@@ -28,6 +28,7 @@ on:
       - "client/src/pages/mail-signup.tsx"
       - "migrations/20261112_chatvice_mail_public_signup_v6.sql"
       - "migrations/20261113_chatvice_mail_unlimited_public_v7.sql"
+      - "migrations/20261201_chatvice_mail_customer_auth_v8.sql"
       - "server/mail/public-signup.ts"
       - "server/mail/public-signup.integration.test.ts"
       - "scripts/mail-session-recovery.test.mjs"
@@ -76,6 +77,7 @@ on:
       - ".github/workflows/chatvice-mail-ci.yml"
   push:
     branches:
+      - "feat/mail-customer-auth-delivery-20261201"
       - "fix/mail-session-recovery-20261112"
       - "feat/mail-unlimited-mailboxes-no-daily-quota-20261113"
       - "feat/mail-public-self-signup-20261112"
@@ -91,7 +93,7 @@ permissions:
   contents: read
 jobs:
   mail-and-build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     services:
       postgres:
@@ -127,6 +129,8 @@ jobs:
         run: node --import tsx --test scripts/mail-session-recovery.test.mjs
       - name: Verify public signup, contact proof, permissions, and sending quotas
         run: npx tsx --test server/mail/public-signup.integration.test.ts
+      - name: Verify signed transactional authentication delivery
+        run: npx tsx --test server/mail/customer-auth.test.ts server/mail/customer-auth.integration.test.ts
       - name: Test mail tenant isolation on disposable PostgreSQL
         run: npx tsx --test server/mail/integration.test.ts
       - name: Rehearse encrypted PostgreSQL backup and restore on disposable CI
