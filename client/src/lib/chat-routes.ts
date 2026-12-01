@@ -14,6 +14,8 @@ export const chatRoutes = {
   login: () => getChatPath('/chat/login'),
   verify: (phone: string, method: string) => 
     `${getChatPath('/chat/verify')}?phone=${encodeURIComponent(phone)}&method=${method}`,
+  emailVerify: (challengeId:string,purpose:string) =>
+    `${getChatPath('/chat/verify')}?challenge=${encodeURIComponent(challengeId)}&purpose=${encodeURIComponent(purpose)}`,
   register: () => getChatPath('/chat/register'),
   inbox: () => getChatPath('/chat/inbox'),
   stores: () => getChatPath('/chat/stores'),

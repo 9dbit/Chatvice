@@ -52,6 +52,7 @@ import { useToast } from "@/hooks/use-toast";
 import { QRCodeSVG } from "qrcode.react";
 import { SiPaypal, SiBitcoin, SiEthereum, SiSolana, SiBinance, SiTether, SiRipple } from "react-icons/si";
 import PayPalButton from "@/components/PayPalButton";
+import E2PayButton from "@/components/payments/E2PayButton";
 import chatviceDarkLogo from "@assets/Chatvice-02_1778420788538.png";
 import chatviceLightLogo from "@assets/Chatvice-04_1767550221276.png";
 import qrisLogoImg from "@assets/IMG_6802_1778414496751.jpeg";
@@ -241,7 +242,7 @@ interface UnifiedProduct {
 /* Product detail popup                                                 */
 /* ------------------------------------------------------------------ */
 
-type Phase = "info" | "qr" | "va" | "bank_transfer" | "paypal" | "crypto" | "crypto_proof_sent" | "success" | "pending_activation" | "failed";
+type Phase = "e2pay" | "info" | "qr" | "va" | "bank_transfer" | "paypal" | "crypto" | "crypto_proof_sent" | "success" | "pending_activation" | "failed";
 
 interface CryptoCoin {
   id: string;
@@ -281,7 +282,7 @@ export function ProductPopup({
   const [payment, setPayment] = useState<PaymentResponse | null>(null);
   const [tcOpen, setTcOpen] = useState(false);
   const [selectedConvPackage, setSelectedConvPackage] = useState("conversations_2k");
-  const [selectedPaymentMethod, setSelectedPaymentMethod] = useState<"qris" | "va" | "bank" | "paypal" | "crypto">("qris");
+  const [selectedPaymentMethod, setSelectedPaymentMethod] = useState<"qris" | "va" | "bank" | "paypal" | "crypto" | "e2pay">("paypal");
   const [selectedBank, setSelectedBank] = useState<string>("");
   const [timeRemaining, setTimeRemaining] = useState(0);
   const [isDark, setIsDark] = useState(() => document.documentElement.classList.contains("dark"));
@@ -498,6 +499,7 @@ export function ProductPopup({
   };
 
   const handleBuy = () => {
+    if (selectedPaymentMethod === "paypal" || selectedPaymentMethod === "e2pay") { setPhase(selectedPaymentMethod); return; }
     if (selectedPaymentMethod === "va" || selectedPaymentMethod === "bank") {
       if (!selectedBank) {
         toast({ title: "Pilih bank terlebih dahulu", variant: "destructive" });
@@ -872,6 +874,8 @@ export function ProductPopup({
         </div>
         <div className="pt-1">
           <PayPalButton
+            productType={addon ? 'addon' : 'booster'}
+            productId={addon?.addonType || effectiveBooster?.boosterType || ''}
             amount={paypalUsdAmount}
             currency="USD"
             intent="CAPTURE"
@@ -1147,9 +1151,7 @@ export function ProductPopup({
               <div className="grid grid-cols-2 gap-1.5">
                 {(
                   [
-                    { id: "qris" as const, label: "QRIS", available: true },
-                    { id: "va" as const, label: "Virtual Account", available: true },
-                    { id: "bank" as const, label: "Bank Transfer", available: true },
+                    { id: "e2pay" as const, label: "E2Pay", available: true },
                     { id: "paypal" as const, label: "PayPal", available: true },
                     { id: "crypto" as const, label: "Kripto", available: true },
                   ]
@@ -1169,9 +1171,7 @@ export function ProductPopup({
                     ].join(" ")}
                     data-testid={`button-payment-method-${m.id}`}
                   >
-                    {m.id === "qris" && <QrCode className="w-3.5 h-3.5 shrink-0" />}
-                    {m.id === "va" && <CreditCard className="w-3.5 h-3.5 shrink-0" />}
-                    {m.id === "bank" && <Building2 className="w-3.5 h-3.5 shrink-0" />}
+                    {m.id === "e2pay" && <QrCode className="w-3.5 h-3.5 shrink-0" />}
                     {m.id === "paypal" && <SiPaypal className="w-3.5 h-3.5 shrink-0" />}
                     {m.id === "crypto" && <Bitcoin className="w-3.5 h-3.5 shrink-0" />}
                     <span className="flex-1 truncate">{m.label}</span>
@@ -1253,7 +1253,7 @@ export function ProductPopup({
                   <li>Pembayaran kripto bersifat manual — aktivasi dilakukan dalam 1×24 jam setelah konfirmasi jaringan diterima.</li>
                 )}
                 {selectedPaymentMethod !== "paypal" && selectedPaymentMethod !== "crypto" && (
-                  <li>Pembayaran diproses oleh 12Pay melalui QRIS dan bersifat non-refundable.</li>
+                  <li>Pembayaran E2Pay sedang disiapkan. Ketersediaan dikonfirmasi sebelum checkout.</li>
                 )}
                 {addon && <li>Biaya berlangganan ditagih setiap bulan. Anda dapat membatalkan kapan saja melalui menu Billing.</li>}
                 {booster && <li>Kuota dikreditkan ke akun secara instan setelah pembayaran terverifikasi. Non-transferable.</li>}
@@ -1352,6 +1352,7 @@ export function ProductPopup({
           {phase === "va" && renderVA()}
           {phase === "bank_transfer" && renderBankTransfer()}
           {phase === "paypal" && renderPaypal()}
+          {phase === "e2pay" && <div className="space-y-4"><E2PayButton productType={addon ? 'addon' : 'booster'} productId={addon?.addonType || effectiveBooster?.boosterType || ''} /><Button variant="outline" onClick={() => setPhase('info')}>Ganti metode</Button></div>}
           {phase === "crypto" && renderCrypto()}
           {phase === "crypto_proof_sent" && renderCryptoProofSent()}
           {phase === "success" && renderSuccess()}
@@ -1383,6 +1384,8 @@ export function ProductPopup({
               )}
               {addonActive
                 ? "Sudah berlangganan"
+                : selectedPaymentMethod === "e2pay"
+                  ? (addon ? "Subscribe via E2Pay" : "Beli via E2Pay")
                 : selectedPaymentMethod === "paypal"
                   ? (addon ? "Subscribe via PayPal" : "Beli via PayPal")
                   : selectedPaymentMethod === "crypto"
