@@ -56,7 +56,7 @@ export function registerRecurringRoutes(app:Express,requireMerchant:RequestHandl
     const subscription=await ownedSubscription(req.session.merchantId!,config.mode);
     const remote=await paypalRequest(config.mode,'/v1/billing/subscriptions/'+subscription.provider_subscription_id);
     if (remote.id!==subscription.provider_subscription_id) throw new PaymentError(409,'SUBSCRIPTION_MISMATCH','Subscription does not match this account');
-    res.json({status:remote.status,id:remote.id,legacy:!!subscription.legacy,nextBillingTime:remote.billing_info?.next_billing_time,lastPaymentAmount:remote.billing_info?.last_payment?.amount,lastPaymentStatus:remote.billing_info?.failed_payments_count?'failed':remote.billing_info?.last_payment?'succeeded':'pending'});
+    res.json({status:remote.status,id:remote.id,subscriptionId:remote.id,legacy:!!subscription.legacy,nextBillingTime:remote.billing_info?.next_billing_time || null,lastPaymentAmount:remote.billing_info?.last_payment?.amount?.value || null,lastPaymentStatus:remote.billing_info?.failed_payments_count?'failed':remote.billing_info?.last_payment?'succeeded':'pending'});
   }));
   app.post('/api/paypal/subscription/cancel',requireMerchant,paymentHandler(async(req,res)=>{
     const config=requirePaymentConfig('paypal',true);assertSameOrigin(req.get('origin'),config.origin);await requirePaymentSchema();

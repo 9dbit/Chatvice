@@ -1,3 +1,4 @@
+import PaymentRecovery from "@/components/payments/PaymentRecovery";
 import { useLanguage } from "@/hooks/use-language";
 import { useState, useEffect, useRef } from "react";
 import chatviceLogoImg from "@assets/Chatvice-02_1778420788538.png";
@@ -112,7 +113,7 @@ interface BillingTransaction {
   invoiceNumber: string | null;
   amount: number;
   amountFormatted: string;
-  status: 'pending' | 'paid' | 'failed' | 'expired' | 'cancelled';
+  status: 'pending' | 'paid' | 'completed' | 'paid_review' | 'failed' | 'expired' | 'cancelled';
   paymentMethod: string | null;
   planName: string | null;
   subscriptionMonths: number | null;
@@ -286,7 +287,9 @@ export default function BillingPage() {
     lastPaymentStatus: 'succeeded' | 'failed' | 'pending';
     subscriptionId: string;
   }
-  const hasPaypalSub = !!(billingStatus?.paypalSubscriptionId && billingStatus.paymentProvider === 'paypal');
+  const hasPaypalSub = !!billingStatus?.paypalSubscriptionId;
+  const { data: paymentProviders } = useQuery<any>({ queryKey: ['/api/payments/readiness'] });
+  const recurringRequestKey = useRef(crypto.randomUUID());
   const { data: paypalSubStatus, isLoading: isLoadingPaypalStatus } = useQuery<PaypalSubscriptionStatus>({
     queryKey: ["/api/paypal/subscription/status"],
     enabled: hasPaypalSub,
@@ -1391,6 +1394,8 @@ export default function BillingPage() {
         );
       })()}
 
+      <PaymentRecovery />
+
       {/* Subscription Expiry Warning Banner */}
       {!dismissedExpiryBanner && billingStatus?.status === 'active' && billingStatus.currentPeriodEnd && (() => {
         const daysLeft = Math.ceil((new Date(billingStatus.currentPeriodEnd).getTime() - Date.now()) / (1000 * 60 * 60 * 24));
@@ -2250,8 +2255,8 @@ export default function BillingPage() {
                         >
                           <div className="flex items-center gap-3 min-w-0">
                             <div className={`w-2 h-2 rounded-full shrink-0 ${
-                              tx.status === 'paid' ? 'bg-green-500' :
-                              tx.status === 'pending' ? 'bg-amber-500' :
+                              (tx.status === 'paid' || tx.status === 'completed') ? 'bg-green-500' :
+                              (tx.status === 'pending' || tx.status === 'paid_review') ? 'bg-amber-500' :
                               tx.status === 'expired' ? 'bg-gray-400' :
                               'bg-red-500'
                             }`} />
@@ -2272,11 +2277,12 @@ export default function BillingPage() {
                           <div className="text-right shrink-0">
                             <p className="text-xs font-semibold">{tx.amountFormatted}</p>
                             <Badge 
-                              variant={tx.status === 'paid' ? 'default' : tx.status === 'pending' ? 'secondary' : 'destructive'} 
+                              variant={(tx.status === 'paid' || tx.status === 'completed') ? 'default' : (tx.status === 'pending' || tx.status === 'paid_review') ? 'secondary' : 'destructive'}
                               className="text-[9px] h-4 px-1.5"
                             >
-                              {tx.status === 'paid' ? 'Paid' : 
-                               tx.status === 'pending' ? 'Pending' : 
+                              {(tx.status === 'paid' || tx.status === 'completed') ? 'Paid' :
+                               tx.status === 'paid_review' ? 'Payment received · review pending' :
+                               tx.status === 'pending' ? 'Pending' :
                                tx.status === 'expired' ? 'Expired' :
                                tx.status === 'cancelled' ? 'Cancelled' : 'Failed'}
                             </Badge>
@@ -2696,7 +2702,7 @@ export default function BillingPage() {
       )}
 
       {/* PayPal Auto-Renewal Card */}
-      {billingStatus?.hasActiveSubscription && billingStatus.billingInterval !== 'annual' && (
+      {billingStatus && (hasPaypalSub || (billingStatus.hasActiveSubscription && billingStatus.billingInterval !== 'annual')) && (
         <Card data-testid="card-paypal-auto-renewal">
           <CardHeader className="pb-3">
             <div className="flex items-center gap-2">
@@ -2815,14 +2821,14 @@ export default function BillingPage() {
                 <Button
                   size="sm"
                   data-testid="button-enable-paypal-renewal"
-                  disabled={paypalAutoRenewalLoading}
+                  disabled={paypalAutoRenewalLoading || !paymentProviders?.paypal?.ready || !paymentProviders?.subscriptionsEnabled}
                   onClick={async () => {
                     setPaypalAutoRenewalLoading(true);
                     try {
                       const res = await fetch('/api/paypal/subscription', {
                         method: 'POST',
                         credentials: 'include',
-                        headers: { 'Content-Type': 'application/json' },
+                        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': recurringRequestKey.current },
                       });
                       if (!res.ok) {
                         const err = await res.json();
@@ -2839,7 +2845,7 @@ export default function BillingPage() {
                   }}
                 >
                   {paypalAutoRenewalLoading ? <Loader2 className="w-4 h-4 animate-spin mr-2" /> : null}
-                  Enable PayPal Auto-Renewal
+                  {paymentProviders?.subscriptionsEnabled ? 'Enable PayPal Auto-Renewal' : 'Automatic renewal is being prepared'}
                 </Button>
               </div>
             )}

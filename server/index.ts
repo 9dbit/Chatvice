@@ -92,7 +92,6 @@ try {
 } catch (error) {
   console.warn('Failed to create uploads directory:', error);
 }
-app.use("/uploads", express.static(uploadsPath));
 
 // Serve exports as forced downloads
 const exportsPath = mediaDirectory("exports");
@@ -141,7 +140,7 @@ initPayment();
 // Universal payment webhook endpoint
 app.post(
   '/api/payment/webhook',
-  express.json(),
+  express.json({ verify: (req, _res, buf) => { req.rawBody = buf; } }),
   async (req, res) => {
     // 12Pay sends headers as "Signature" and "Request-Timestamp"
     // Support both naming conventions for compatibility
@@ -157,7 +156,7 @@ app.post(
         status: payload.status,
       });
 
-      const result = await PaymentWebhookHandler.processWebhook(payload, signature, timestamp);
+      const result = await PaymentWebhookHandler.processWebhook(payload, signature, timestamp, Buffer.isBuffer(req.rawBody) ? req.rawBody : undefined, req.path);
       
       if (result.success) {
         res.status(200).json({ success: true, message: result.message });
@@ -172,13 +171,13 @@ app.post(
 );
 
 // Legacy webhook endpoint (redirect to new endpoint for backward compatibility)
-app.post('/api/12pay/webhook', express.json(), async (req, res) => {
+app.post('/api/12pay/webhook', express.json({ verify: (req, _res, buf) => { req.rawBody = buf; } }), async (req, res) => {
   const signature = (req.headers['signature'] || req.headers['x-signature']) as string || '';
   const timestamp = (req.headers['request-timestamp'] || req.headers['x-timestamp']) as string || '';
   
   try {
     const payload: PaymentWebhookPayload = req.body;
-    const result = await PaymentWebhookHandler.processWebhook(payload, signature, timestamp);
+    const result = await PaymentWebhookHandler.processWebhook(payload, signature, timestamp, Buffer.isBuffer(req.rawBody) ? req.rawBody : undefined, req.path);
     
     if (result.success) {
       res.status(200).json({ success: true, message: result.message });
@@ -252,6 +251,9 @@ app.use((req, res, next) => {
 
   await ensureWelcomeBubblePromoColumns(pool);
   await registerRoutes(httpServer, app);
+
+  // Customer media guards registered with the routes must run before static delivery.
+  app.use("/uploads", express.static(uploadsPath));
 
   app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
     const status = err.status || err.statusCode || 500;

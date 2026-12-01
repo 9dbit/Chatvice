@@ -50,11 +50,12 @@ import {
 } from "lucide-react";
 import { SiWhatsapp, SiTelegram, SiMessenger, SiPaypal, SiBitcoin, SiEthereum, SiSolana, SiBinance, SiTether, SiRipple } from "react-icons/si";
 import PayPalButton from "@/components/PayPalButton";
+import E2PayButton from "@/components/payments/E2PayButton";
 import chatviceLogoImg from "@assets/Chatvice-02_1778420788538.png";
 import chatviceCryptoLogo from "@assets/Chatvice-04_1767550221276.png";
 import qrisLogoImg from "@assets/IMG_6802_1778414496751.jpeg";
 
-type PaymentMethod = 'qris' | 'bank_transfer' | 'virtual_account' | 'ewallet' | 'payment_link' | 'credit_card' | 'crypto' | 'paypal';
+type PaymentMethod = 'qris' | 'bank_transfer' | 'virtual_account' | 'ewallet' | 'payment_link' | 'credit_card' | 'crypto' | 'paypal' | 'e2pay';
 
 interface ExchangeRateData {
   rate: number;
@@ -174,70 +175,7 @@ interface CryptoCoin {
   bgColor: string;
 }
 
-const CRYPTO_COINS: CryptoCoin[] = [
-  { 
-    id: 'btc', 
-    symbol: 'BTC', 
-    name: 'Bitcoin', 
-    network: 'BTC Network',
-    address: 'bc1q9mk7032hjfu0fu9cnk0c3tgk7z5vxswaz3avy6',
-    icon: SiBitcoin,
-    color: '#F7931A',
-    bgColor: 'bg-orange-500/10'
-  },
-  { 
-    id: 'eth', 
-    symbol: 'ETH', 
-    name: 'Ethereum', 
-    network: 'ERC-20',
-    address: '0xD395A9CFC24848828b731d42eb1c9242D5BD9cA7',
-    icon: SiEthereum,
-    color: '#627EEA',
-    bgColor: 'bg-blue-500/10'
-  },
-  { 
-    id: 'sol', 
-    symbol: 'SOL', 
-    name: 'Solana', 
-    network: 'SOL Network',
-    address: 'FvfgL8MdwZ7Po6795XHCgF6rWsCEdmUxwDgMD2Fn6zQg',
-    memo: 'No memo required',
-    icon: SiSolana,
-    color: '#9945FF',
-    bgColor: 'bg-purple-500/10'
-  },
-  { 
-    id: 'bnb', 
-    symbol: 'BNB', 
-    name: 'BNB', 
-    network: 'BEP-20',
-    address: '0xD395A9CFC24848828b731d42eb1c9242D5BD9cA7',
-    icon: SiBinance,
-    color: '#F3BA2F',
-    bgColor: 'bg-yellow-500/10'
-  },
-  { 
-    id: 'usdt', 
-    symbol: 'USDT', 
-    name: 'Tether', 
-    network: 'ERC-20',
-    address: '0xD395A9CFC24848828b731d42eb1c9242D5BD9cA7',
-    icon: SiTether,
-    color: '#26A17B',
-    bgColor: 'bg-green-500/10'
-  },
-  { 
-    id: 'xrp', 
-    symbol: 'XRP', 
-    name: 'Ripple', 
-    network: 'XRP Ledger',
-    address: 'raAGkuxS7b92wYWRKERQCDknKz9fMpyJpH',
-    memo: 'No destination tag required',
-    icon: SiRipple,
-    color: '#23292F',
-    bgColor: 'bg-gray-500/10'
-  },
-];
+const CRYPTO_COINS: CryptoCoin[] = [];
 
 interface PaymentLinkResponse {
   paymentMethod: 'payment_link';
@@ -253,14 +191,10 @@ interface PaymentLinkResponse {
 }
 
 const PAYMENT_METHODS: PaymentMethodOption[] = [
-  { id: 'qris', name: 'QRIS', description: 'All e-wallets & mobile banking', icon: QrCode, available: true, provider: '12Pay' },
-  { id: 'virtual_account', name: 'Virtual Account', description: 'Automatic verification', icon: CreditCard, available: true, provider: '12Pay' },
-  { id: 'bank_transfer', name: 'Bank Transfer', description: 'Transfer to merchant account', icon: Building2, available: true, provider: '12Pay' },
-  { id: 'paypal', name: 'PayPal', description: 'Pay with PayPal account or credit card', icon: () => <SiPaypal className="w-5 h-5" />, available: true, provider: 'PayPal' },
-  { id: 'ewallet', name: 'E-Wallet', description: 'Use QRIS for e-wallets', icon: Wallet, available: false, provider: '12Pay' },
-  { id: 'payment_link', name: 'Payment Link', description: 'Share checkout link to others', icon: Link2, available: true, provider: 'Share' },
-  { id: 'credit_card', name: 'Credit Card', description: 'Coming soon via PayPal', icon: CreditCard, available: false, provider: 'PayPal' },
-  { id: 'crypto', name: 'Cryptocurrency', description: 'Pay with BTC, ETH, SOL, BNB, USDT, XRP', icon: Bitcoin, available: true, provider: 'Manual' },
+  { id: 'paypal', name: 'PayPal', description: 'Pay in USD with PayPal or card', icon: () => <SiPaypal className="w-5 h-5" />, available: true, provider: 'PayPal' },
+  { id: 'e2pay', name: 'E2Pay', description: 'Local payments in Indonesian rupiah', icon: Wallet, available: true, provider: 'E2Pay' },
+  { id: 'payment_link', name: 'Payment Link', description: 'Share this checkout page', icon: Link2, available: true, provider: 'Share' },
+  { id: 'crypto', name: 'Cryptocurrency', description: 'Awaiting verified wallet configuration', icon: Bitcoin, available: false, provider: 'Manual' },
 ];
 
 // 12Pay QRIS maximum limit per transaction
@@ -311,7 +245,7 @@ export default function CheckoutPage() {
     navigate('/dashboard/plans');
   };
   
-  const [selectedPaymentMethod, setSelectedPaymentMethod] = useState<PaymentMethod>('qris');
+  const [selectedPaymentMethod, setSelectedPaymentMethod] = useState<PaymentMethod>('paypal');
   const [selectedBank, setSelectedBank] = useState<string>('');
   const [termsAccepted, setTermsAccepted] = useState(false);
   const [paymentStep, setPaymentStep] = useState<PaymentStep>('select_method');
@@ -1540,7 +1474,7 @@ export default function CheckoutPage() {
               <Button 
                 className="w-full h-11 min-h-[44px]"
                 onClick={handleProceedToPayment}
-                disabled={!termsAccepted || checkoutMutation.isPending || (needsBankSelection && !selectedBank) || selectedPaymentMethod === 'payment_link' || selectedPaymentMethod === 'paypal'}
+                disabled={!termsAccepted || checkoutMutation.isPending || (needsBankSelection && !selectedBank) || selectedPaymentMethod === 'payment_link' || selectedPaymentMethod === 'paypal' || selectedPaymentMethod === 'e2pay'}
                 data-testid="button-proceed-payment"
               >
                 {checkoutMutation.isPending ? (
@@ -1549,7 +1483,7 @@ export default function CheckoutPage() {
                   <ArrowRight className="w-4 h-4 mr-2" />
                 )}
                 <span className="text-sm">
-                  {selectedPaymentMethod === 'payment_link' ? 'Use share buttons on the right' : selectedPaymentMethod === 'paypal' ? 'Use PayPal button on the right' : isAddonMode ? `Subscribe • $${selectedAddonConfig?.monthlyPriceUsd?.toFixed(2) || '12.00'}/mo` : `Subscribe • $${finalPriceUSD.toFixed(2)}`}
+                  {selectedPaymentMethod === 'payment_link' ? 'Use share buttons on the right' : selectedPaymentMethod === 'e2pay' ? 'Use E2Pay button on the right' : selectedPaymentMethod === 'paypal' ? 'Use PayPal button on the right' : isAddonMode ? `Subscribe • $${selectedAddonConfig?.monthlyPriceUsd?.toFixed(2) || '12.00'}/mo` : `Subscribe • $${finalPriceUSD.toFixed(2)}`}
                 </span>
               </Button>
             </div>
@@ -1717,6 +1651,18 @@ export default function CheckoutPage() {
                         )}
                       </AnimatePresence>
 
+                      {selectedPaymentMethod === method.id && method.id === 'e2pay' && (
+                        <div className="p-4 border-t space-y-3">
+                          {termsAccepted ? <E2PayButton
+                            productType={isAddonMode ? 'addon' : 'subscription'}
+                            productId={isAddonMode ? addonType || '' : isInvoiceMode ? 'custom' : planId || ''}
+                            invoiceId={invoiceId || undefined}
+                            promoCode={promoCode || undefined}
+                            billingInterval={billingInterval}
+                          /> : <p className="text-sm text-muted-foreground">Please accept the Terms of Service above to enable payment</p>}
+                        </div>
+                      )}
+
                       {/* PayPal payment panel */}
                       <AnimatePresence>
                         {selectedPaymentMethod === method.id && method.id === 'paypal' && (
@@ -1730,7 +1676,7 @@ export default function CheckoutPage() {
                             <div className="pt-3 space-y-3">
                               <div className="p-2 rounded-md bg-blue-50 dark:bg-blue-900/20 border border-blue-200 dark:border-blue-800">
                                 <p className="text-[10px] text-blue-700 dark:text-blue-300">
-                                  Pay securely with your PayPal account or credit/debit card. Amount: ${(finalPrice / exchangeRate).toFixed(2)} USD
+                                  Pay securely with your PayPal account or credit/debit card. Confirm the current total below.
                                 </p>
                               </div>
 
@@ -1740,7 +1686,10 @@ export default function CheckoutPage() {
                                     amount={(finalPrice / exchangeRate).toFixed(2)}
                                     currency="USD"
                                     intent="CAPTURE"
-                                    planId={planId || ''}
+                                    productType={isAddonMode ? 'addon' : 'subscription'}
+                                    productId={isAddonMode ? addonType || '' : isInvoiceMode ? 'custom' : planId || ''}
+                                    invoiceId={invoiceId || undefined}
+                                    promoCode={promoCode || undefined}
                                     billingInterval={billingInterval}
                                     onSuccess={(data) => {
                                       console.log("PayPal payment success:", data);
@@ -1866,7 +1815,7 @@ export default function CheckoutPage() {
             <Button 
               className="w-full h-11 min-h-[44px]"
               onClick={handleProceedToPayment}
-              disabled={!termsAccepted || checkoutMutation.isPending || (needsBankSelection && !selectedBank) || selectedPaymentMethod === 'payment_link' || selectedPaymentMethod === 'paypal'}
+              disabled={!termsAccepted || checkoutMutation.isPending || (needsBankSelection && !selectedBank) || selectedPaymentMethod === 'payment_link' || selectedPaymentMethod === 'paypal' || selectedPaymentMethod === 'e2pay'}
               data-testid="button-proceed-payment-mobile"
             >
               {checkoutMutation.isPending ? (
@@ -1875,7 +1824,7 @@ export default function CheckoutPage() {
                 <ArrowRight className="w-4 h-4 mr-2" />
               )}
               <span className="text-sm">
-                {selectedPaymentMethod === 'payment_link' ? 'Use share buttons above' : selectedPaymentMethod === 'paypal' ? 'Use PayPal button above' : isAddonMode ? `Subscribe • $${selectedAddonConfig?.monthlyPriceUsd?.toFixed(2) || '12.00'}/mo` : `Subscribe • $${finalPriceUSD.toFixed(2)}`}
+                {selectedPaymentMethod === 'payment_link' ? 'Use share buttons above' : selectedPaymentMethod === 'e2pay' ? 'Use E2Pay button above' : selectedPaymentMethod === 'paypal' ? 'Use PayPal button above' : isAddonMode ? `Subscribe • $${selectedAddonConfig?.monthlyPriceUsd?.toFixed(2) || '12.00'}/mo` : `Subscribe • $${finalPriceUSD.toFixed(2)}`}
               </span>
             </Button>
           </div>

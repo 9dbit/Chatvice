@@ -15,13 +15,17 @@ on:
       - 'scripts/customer-auth-schema.mjs'
       - '.github/workflows/customer-email-auth.yml'
   workflow_dispatch:
+  push:
+    branches: [feat/chatvice-email-payments-20261201]
+permissions:
+  contents: read
 jobs:
   auth:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     services:
       postgres:
-        image: postgres:16
+        image: postgres:18
         env:
           POSTGRES_USER: auth_test
           POSTGRES_PASSWORD: synthetic-test-only

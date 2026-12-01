@@ -1,5 +1,7 @@
 import { randomBytes } from 'crypto';
-import { verifyWebhookSignature, getActiveGatewayName } from './twelvePayClient';
+import { verifyWebhookSignatureAsync, getActiveGatewayName } from './twelvePayClient';
+import { reconcileLegacyNotification } from './payments/legacy';
+import { quotaColumns } from './payments/protocol';
 import { storage } from './storage';
 import { subscriptionPlans, type SubscriptionPlanId, type BoosterEntitlementSnapshot, type BoosterQuotaField } from '@shared/schema';
 import { getEffectiveSubscriptionPlan } from './subscriptionPlanUtils';
@@ -45,15 +47,29 @@ export class PaymentWebhookHandler {
   static async processWebhook(
     payload: PaymentWebhookPayload,
     signature: string,
-    timestamp: string
+    timestamp: string,
+    rawBody?: Buffer,
+    requestPath = '/api/payment/webhook'
   ): Promise<{ success: boolean; message: string }> {
     const gatewayName = await getActiveGatewayName();
-    const payloadString = JSON.stringify(payload);
-    const isValid = verifyWebhookSignature(payloadString, timestamp, signature);
+    if (!rawBody) return { success: false, message: 'Raw request body required' };
+    const persisted = await storage.getPaymentTransactionByExternalId(payload.external_id);
+    if (!persisted || persisted.amount !== payload.amount || (payload.metadata?.merchantId && payload.metadata.merchantId !== persisted.merchantId)) return { success: false, message: 'Payment does not match a stored legacy order' };
+    const isValid = await verifyWebhookSignatureAsync(rawBody, timestamp, signature, requestPath, payload.external_id);
     
     if (!isValid) {
       console.warn(`Invalid ${gatewayName} webhook signature - rejecting request`);
       return { success: false, message: 'Invalid signature' };
+    }
+
+    // Only legacy boosters have a tested atomic entitlement claim. Retained
+    // subscription/custom/add-on orders are durably reconciled instead of
+    // acknowledging success before a separate, crash-prone entitlement write.
+    const saved=(persisted.gatewayResponse || {}) as {type?:string;snapshot?:{quotaField?:string;quotaAmount?:number}};
+    const validBooster=saved.type==='booster' && !!quotaColumns[saved.snapshot?.quotaField || ''] && Number.isSafeInteger(saved.snapshot?.quotaAmount) && saved.snapshot!.quotaAmount!>0 && ['pending','paid','completed'].includes(persisted.status || '');
+    if (!validBooster || payload.status!=='PAID') {
+      await reconcileLegacyNotification(persisted.id,payload.status,payload.amount,payload.external_id);
+      return {success:true,message:payload.status==='PAID'?'Payment verified; entitlement confirmation pending':'Payment notification recorded'};
     }
 
     console.log(`Processing ${gatewayName} webhook:`, {
@@ -63,17 +79,7 @@ export class PaymentWebhookHandler {
     });
 
     try {
-      switch (payload.status) {
-        case 'PAID':
-          return await this.handlePaymentSuccess(payload);
-        case 'EXPIRED':
-          return await this.handlePaymentExpired(payload);
-        case 'CANCELLED':
-        case 'FAILED':
-          return await this.handlePaymentFailed(payload);
-        default:
-          return { success: true, message: 'Webhook received' };
-      }
+      return await this.handlePaymentSuccess(payload);
     } catch (error: any) {
       console.error('Webhook processing error:', error);
       return { success: false, message: error.message };
@@ -859,44 +865,9 @@ export async function checkAndRenewExpiredSubscriptions(): Promise<void> {
       );
       if (expiresAt > now) continue;
 
-      // Skip if they have an active PayPal subscription (PayPal handles renewal)
-      if (isExpiredPaidSubscription && merchant.paypalSubscriptionId) {
-        // Verify the PayPal subscription is actually in ACTIVE state before skipping
-        try {
-          const { getPaypalSubscription } = await import('./paypal');
-          const sub = await getPaypalSubscription(merchant.paypalSubscriptionId);
-          if (sub?.status === 'ACTIVE') {
-            console.log(`[subscription-expiry] Merchant ${merchant.id} has active PayPal subscription, skipping`);
-            continue;
-          }
-          // PayPal subscription is not active — clear the stale ID and fall through to expire
-          console.log(`[subscription-expiry] Merchant ${merchant.id} PayPal subscription status=${sub?.status}, clearing ID and expiring`);
-          await storage.updateMerchantSubscription(merchant.id, { paypalSubscriptionId: null });
-        } catch (err: unknown) {
-          // Use structured PaypalApiError.status to distinguish definitive failures
-          // (404 stale ID, 400/422 invalid) from transient errors (5xx, network).
-          // Fail closed on definitive failures so a broken PayPal linkage cannot
-          // keep an expired subscription active forever.
-          const { PaypalApiError } = await import('./paypal');
-          if (err instanceof PaypalApiError) {
-            const isDefinitiveFailure = err.status === 404 || err.status === 400 || err.status === 422;
-            if (isDefinitiveFailure) {
-              console.warn(`[subscription-expiry] PayPal subscription for merchant ${merchant.id} returned HTTP ${err.status} — treating as inactive, clearing ID and expiring`);
-              await storage.updateMerchantSubscription(merchant.id, { paypalSubscriptionId: null });
-              // Fall through to expire this merchant
-            } else {
-              // Transient API error (5xx, rate-limit, etc.) — skip conservatively this run
-              console.error(`[subscription-expiry] Transient PayPal error for merchant ${merchant.id} (HTTP ${err.status}):`, err.message);
-              continue;
-            }
-          } else {
-            // Non-PayPal error (network failure, DNS, etc.) — skip conservatively
-            const msg = err instanceof Error ? err.message : String(err);
-            console.error(`[subscription-expiry] Network error verifying PayPal subscription for merchant ${merchant.id}:`, msg);
-            continue;
-          }
-        }
-      }
+      // A billing agreement being ACTIVE is not proof of a successful charge.
+      // Verified sale fulfilment atomically extends currentPeriodEnd; an overdue
+      // account can expire without erasing its cancellable PayPal agreement.
 
       // Mark as expired and reset usage counter
       await storage.updateMerchantSubscription(merchant.id, {

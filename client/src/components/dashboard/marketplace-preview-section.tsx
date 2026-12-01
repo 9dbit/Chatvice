@@ -255,14 +255,8 @@ interface CryptoCoin {
   color: string;
 }
 
-const CRYPTO_COINS: CryptoCoin[] = [
-  { id: "btc", symbol: "BTC", name: "Bitcoin", network: "BTC Network", address: "bc1q9mk7032hjfu0fu9cnk0c3tgk7z5vxswaz3avy6", Icon: SiBitcoin, color: "#F7931A" },
-  { id: "eth", symbol: "ETH", name: "Ethereum", network: "ERC-20", address: "0xD395A9CFC24848828b731d42eb1c9242D5BD9cA7", Icon: SiEthereum, color: "#627EEA" },
-  { id: "sol", symbol: "SOL", name: "Solana", network: "SOL Network", address: "FvfgL8MdwZ7Po6795XHCgF6rWsCEdmUxwDgMD2Fn6zQg", memo: "No memo required", Icon: SiSolana, color: "#9945FF" },
-  { id: "bnb", symbol: "BNB", name: "BNB", network: "BEP-20", address: "0xD395A9CFC24848828b731d42eb1c9242D5BD9cA7", Icon: SiBinance, color: "#F3BA2F" },
-  { id: "usdt", symbol: "USDT", name: "Tether", network: "ERC-20", address: "0xD395A9CFC24848828b731d42eb1c9242D5BD9cA7", Icon: SiTether, color: "#26A17B" },
-  { id: "xrp", symbol: "XRP", name: "Ripple", network: "XRP Ledger", address: "raAGkuxS7b92wYWRKERQCDknKz9fMpyJpH", memo: "No destination tag required", Icon: SiRipple, color: "#23292F" },
-];
+// Manual crypto checkout awaits a verified destination configuration.
+const CRYPTO_COINS: CryptoCoin[] = [];
 
 export function ProductPopup({
   productId,
@@ -499,6 +493,10 @@ export function ProductPopup({
   };
 
   const handleBuy = () => {
+    if (selectedPaymentMethod === "crypto") {
+      toast({ title: "Pembayaran kripto belum tersedia", description: "Menunggu konfigurasi wallet terverifikasi." });
+      return;
+    }
     if (selectedPaymentMethod === "paypal" || selectedPaymentMethod === "e2pay") { setPhase(selectedPaymentMethod); return; }
     if (selectedPaymentMethod === "va" || selectedPaymentMethod === "bank") {
       if (!selectedBank) {
@@ -928,86 +926,9 @@ export function ProductPopup({
   );
 
   const renderCrypto = () => (
-    <div className="space-y-3">
-      <div className="rounded-xl border border-border/50 p-4 space-y-3">
-        <div className="flex items-center gap-2">
-          <Bitcoin className="w-5 h-5 text-[#F7931A]" />
-          <p className="font-semibold text-sm text-foreground">Bayar via Kripto</p>
-        </div>
-        <p className="text-xs text-muted-foreground">
-          Kirim pembayaran senilai <span className="font-semibold text-foreground">${paypalUsdAmount} USD</span> ke salah satu alamat wallet berikut. Aktivasi dilakukan manual dalam 1×24 jam setelah konfirmasi.
-        </p>
-        <div className="space-y-2">
-          {CRYPTO_COINS.map((coin) => (
-            <div key={coin.id} className="flex items-start gap-3 rounded-lg bg-muted/30 border border-border/40 px-3 py-2.5">
-              <coin.Icon className="w-5 h-5 mt-0.5 shrink-0" style={{ color: coin.color }} />
-              <div className="flex-1 min-w-0">
-                <div className="flex items-center gap-1.5 mb-0.5">
-                  <span className="text-xs font-semibold text-foreground">{coin.symbol}</span>
-                  <span className="text-[10px] text-muted-foreground">{coin.network}</span>
-                </div>
-                <p className="text-[10px] font-mono text-muted-foreground break-all leading-tight">{coin.address}</p>
-                {coin.memo && (
-                  <p className="text-[9px] text-amber-600 dark:text-amber-400 mt-0.5">{coin.memo}</p>
-                )}
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  navigator.clipboard.writeText(coin.address);
-                  toast({ title: `Alamat ${coin.symbol} disalin` });
-                }}
-                className="shrink-0 p-1 rounded hover-elevate"
-                data-testid={`button-copy-crypto-${coin.id}`}
-              >
-                <Copy className="w-3.5 h-3.5 text-muted-foreground" />
-              </button>
-            </div>
-          ))}
-        </div>
-        <div className="flex items-center gap-1.5 text-[10px] text-amber-600 dark:text-amber-400 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-lg px-3 py-2">
-          <Info className="w-3 h-3 shrink-0" />
-          Setelah transfer, paste tx hash di bawah lalu klik tombol kirim untuk konfirmasi pembayaran.
-        </div>
-      </div>
-
-      {/* TX Hash submission */}
-      <div className="rounded-xl border border-border/50 p-4 space-y-3">
-        <p className="text-xs font-semibold text-foreground">Kirim Bukti Pembayaran</p>
-        <p className="text-[11px] text-muted-foreground">
-          Paste transaction hash (tx hash) dari transfer kripto Anda. Tim kami akan memverifikasi dan mengaktifkan layanan dalam 1×24 jam.
-        </p>
-        <input
-          type="text"
-          value={txHash}
-          onChange={(e) => setTxHash(e.target.value)}
-          placeholder="Contoh: 0x4a3b...f2d1 atau hash transaksi lainnya"
-          className="w-full rounded-md border border-border/60 bg-muted/30 px-3 py-2 text-[11px] font-mono text-foreground placeholder:text-muted-foreground/60 focus:outline-none focus:ring-1 focus:ring-ring"
-          data-testid="input-crypto-txhash"
-        />
-        <Button
-          size="sm"
-          className="w-full rounded-full text-xs"
-          disabled={!txHash.trim() || cryptoProofMutation.isPending}
-          onClick={() => cryptoProofMutation.mutate(txHash.trim())}
-          data-testid="button-submit-crypto-proof"
-        >
-          {cryptoProofMutation.isPending ? (
-            <Loader2 className="w-3.5 h-3.5 animate-spin mr-1.5" />
-          ) : (
-            <CheckCircle2 className="w-3.5 h-3.5 mr-1.5" />
-          )}
-          Kirim Bukti Pembayaran
-        </Button>
-      </div>
-
-      <Button
-        variant="outline"
-        size="sm"
-        className="w-full rounded-full text-xs"
-        onClick={() => setPhase("info")}
-        data-testid="button-back-from-crypto"
-      >
+    <div className="space-y-3" data-testid="marketplace-crypto-unavailable">
+      <p className="text-sm text-muted-foreground">Pembayaran kripto belum tersedia. Menunggu konfigurasi wallet terverifikasi.</p>
+      <Button variant="outline" size="sm" className="w-full rounded-full text-xs" onClick={() => setPhase("info")} data-testid="button-back-from-crypto">
         Ganti Metode Pembayaran
       </Button>
     </div>
@@ -1153,18 +1074,21 @@ export function ProductPopup({
                   [
                     { id: "e2pay" as const, label: "E2Pay", available: true },
                     { id: "paypal" as const, label: "PayPal", available: true },
-                    { id: "crypto" as const, label: "Kripto", available: true },
+                    { id: "crypto" as const, label: "Kripto · menunggu konfigurasi", available: false },
                   ]
                 ).map((m) => (
                   <button
                     key={m.id}
                     type="button"
+                    disabled={!m.available}
+                    title={m.id === "crypto" ? "Menunggu konfigurasi wallet terverifikasi" : undefined}
                     onClick={() => {
+                      if (!m.available) return;
                       setSelectedPaymentMethod(m.id);
                       setSelectedBank("");
                     }}
                     className={[
-                      "flex items-center gap-2 px-2.5 py-2 rounded-lg border text-xs font-medium transition-colors text-left cursor-pointer",
+                      "flex items-center gap-2 px-2.5 py-2 rounded-lg border text-xs font-medium transition-colors text-left cursor-pointer disabled:cursor-not-allowed disabled:opacity-50",
                       selectedPaymentMethod === m.id
                         ? "border-primary bg-primary/5 text-foreground"
                         : "border-border text-muted-foreground",
