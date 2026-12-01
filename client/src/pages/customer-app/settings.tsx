@@ -1,3 +1,4 @@
+import { CustomerEmailSecurity } from "@/components/customer-email-security";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { useLocation } from "wouter";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
@@ -20,10 +21,11 @@ import { QRCodeSVG } from "qrcode.react";
 interface CustomerProfile {
   id: string;
   personalId: string | null;
-  phoneNumber: string;
+  phoneNumber: string | null;
   displayName: string | null;
   avatarUrl: string | null;
   email: string | null;
+  verifiedEmail: string | null;
   isPhoneVerified: boolean;
   notificationsEnabled: boolean;
 }
@@ -61,7 +63,7 @@ export default function CustomerSettingsPage() {
     queryKey: ["/api/customer/media/list"],
   });
   
-  const displayedMedia = showAllMedia ? mediaItems : mediaItems.slice(0, 9);
+  const displayedMedia = showAllMedia ? (mediaItems ?? []) : (mediaItems ?? []).slice(0, 9);
   
   // Initialize sound setting from localStorage
   useEffect(() => {
@@ -248,7 +250,6 @@ export default function CustomerSettingsPage() {
   const handleSaveProfile = () => {
     updateProfileMutation.mutate({
       displayName: displayName.trim() || undefined,
-      email: email.trim() || undefined,
     });
   };
   
@@ -348,7 +349,7 @@ export default function CustomerSettingsPage() {
                   id="email"
                   type="email"
                   value={email}
-                  onChange={(e) => setEmail(e.target.value)}
+                  readOnly
                   placeholder="your@email.com"
                   className="h-8 text-sm"
                   data-testid="input-email"
@@ -366,6 +367,7 @@ export default function CustomerSettingsPage() {
             </div>
           </div>
           
+          <CustomerEmailSecurity verifiedEmail={customer.verifiedEmail} />
           <div className="rounded-lg border bg-card p-3 space-y-3">
             <div className="flex items-center gap-2">
               <div className="p-1.5 rounded-md bg-gradient-to-br from-purple-600 to-indigo-600">
@@ -418,7 +420,7 @@ export default function CustomerSettingsPage() {
                 </div>
                 <span className="text-sm font-medium">Media</span>
               </div>
-              {mediaItems.length > 9 && !showAllMedia && (
+              {(mediaItems ?? []).length > 9 && !showAllMedia && (
                 <Button
                   variant="ghost"
                   size="sm"
@@ -426,7 +428,7 @@ export default function CustomerSettingsPage() {
                   className="h-7 text-xs text-primary"
                   data-testid="button-view-all-media"
                 >
-                  View All ({mediaItems.length})
+                  View All ({(mediaItems ?? []).length})
                 </Button>
               )}
               {showAllMedia && (
@@ -443,7 +445,7 @@ export default function CustomerSettingsPage() {
               )}
             </div>
             
-            {mediaItems.length === 0 ? (
+            {(mediaItems ?? []).length === 0 ? (
               <div className="flex flex-col items-center justify-center py-6 text-muted-foreground">
                 <Image className="w-8 h-8 mb-2 opacity-50" />
                 <p className="text-xs">No media yet</p>

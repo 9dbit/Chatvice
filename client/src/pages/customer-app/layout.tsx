@@ -11,7 +11,8 @@ import chatviceLogoDark from "@assets/Chatvice-04_1769691434945.png";
 
 interface CustomerData {
   id: string;
-  phoneNumber: string;
+  phoneNumber: string | null;
+  email: string | null;
   displayName: string | null;
   avatarUrl: string | null;
 }
@@ -21,7 +22,7 @@ interface CustomerLayoutProps {
 }
 
 export default function CustomerLayout({ children }: CustomerLayoutProps) {
-  const [location] = useLocation();
+  const [location, navigate] = useLocation();
   const navRef = useRef<HTMLDivElement>(null);
   const [sliderStyle, setSliderStyle] = useState({ left: 0, width: 0 });
   const [isInitialized, setIsInitialized] = useState(false);
@@ -30,6 +31,8 @@ export default function CustomerLayout({ children }: CustomerLayoutProps) {
     queryKey: ["/api/customer/me"],
   });
   
+  useEffect(() => { if (customer === null) navigate(chatRoutes.login()); }, [customer, navigate]);
+
   const navItems = [
     { href: chatRoutes.settings(), icon: User, label: "Profile" },
     { href: chatRoutes.stores(), icon: Store, label: "Stores" },
@@ -171,7 +174,7 @@ export default function CustomerLayout({ children }: CustomerLayoutProps) {
             <div className="flex-1 min-w-0">
               <p className="font-medium truncate">{customer?.displayName || "Guest"}</p>
               <p className="text-sm text-muted-foreground truncate">
-                {customer?.phoneNumber}
+                {customer?.phoneNumber || customer?.email}
               </p>
             </div>
           </div>
