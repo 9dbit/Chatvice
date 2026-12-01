@@ -1,3 +1,5 @@
+import PayPalButton from "@/components/PayPalButton";
+import E2PayButton from "@/components/payments/E2PayButton";
 import { useState, useEffect, useRef } from "react";
 import { useLocation, useParams } from "wouter";
 import { useQuery, useMutation } from "@tanstack/react-query";
@@ -146,7 +148,7 @@ function safeErrorMessage(body: any, fallback: string): string {
   return fallback;
 }
 
-type PaymentMethod = "qris" | "va" | "bank";
+type PaymentMethod = "qris" | "va" | "bank" | "paypal" | "e2pay";
 
 const VA_BANKS = [
   { code: "002", name: "Bank Rakyat Indonesia (BRI)" },
@@ -182,7 +184,7 @@ export default function MarketplaceProductDetailPage() {
     ? productId.slice("addon-".length)
     : productId.slice("booster-".length);
 
-  const [selectedPaymentMethod, setSelectedPaymentMethod] = useState<PaymentMethod>("qris");
+  const [selectedPaymentMethod, setSelectedPaymentMethod] = useState<PaymentMethod>("paypal");
   const [selectedBank, setSelectedBank] = useState<string>("");
 
   const [paymentDialog, setPaymentDialog] = useState<{
@@ -356,9 +358,8 @@ export default function MarketplaceProductDetailPage() {
       <div className="grid grid-cols-3 gap-1.5">
         {(
           [
-            { id: "qris" as const, label: "QRIS", Icon: QrCode },
-            { id: "va" as const, label: "Virtual Account", Icon: CreditCard },
-            { id: "bank" as const, label: "Bank Transfer", Icon: Building2 },
+            { id: "paypal" as const, label: "PayPal", Icon: CreditCard },
+            { id: "e2pay" as const, label: "E2Pay", Icon: Building2 },
           ] as { id: PaymentMethod; label: string; Icon: LucideIcon }[]
         ).map((m) => {
           const IconComp = m.Icon;
@@ -505,28 +506,7 @@ export default function MarketplaceProductDetailPage() {
         {!active && <PaymentMethodSelector disabled={isPending} />}
 
         <div className="flex gap-3 flex-wrap">
-          <Button
-            onClick={() => handleBuy(addon.addonType)}
-            disabled={active || isPending}
-            data-testid={`button-subscribe-detail-${addon.addonType}`}
-          >
-            {isPending ? (
-              <Loader2 className="w-4 h-4 animate-spin mr-2" />
-            ) : selectedPaymentMethod === "qris" ? (
-              <QrCode className="w-4 h-4 mr-2" />
-            ) : selectedPaymentMethod === "va" ? (
-              <CreditCard className="w-4 h-4 mr-2" />
-            ) : (
-              <Building2 className="w-4 h-4 mr-2" />
-            )}
-            {active
-              ? "Sudah berlangganan"
-              : selectedPaymentMethod === "qris"
-              ? "Subscribe via QRIS"
-              : selectedPaymentMethod === "va"
-              ? "Subscribe via VA"
-              : "Subscribe via Transfer"}
-          </Button>
+          {!active && (selectedPaymentMethod === 'paypal' ? <PayPalButton productType="addon" productId={addon.addonType} onSuccess={() => { queryClient.invalidateQueries(); navigate('/dashboard/billing'); }} /> : <E2PayButton productType="addon" productId={addon.addonType} />)}
           {!active && (
             <Button
               variant="outline"
@@ -614,26 +594,7 @@ export default function MarketplaceProductDetailPage() {
 
         <PaymentMethodSelector disabled={isPending} />
 
-        <Button
-          onClick={() => handleBuy(undefined, booster.boosterType)}
-          disabled={isPending}
-          data-testid={`button-buy-detail-${booster.boosterType}`}
-        >
-          {isPending ? (
-            <Loader2 className="w-4 h-4 animate-spin mr-2" />
-          ) : selectedPaymentMethod === "qris" ? (
-            <QrCode className="w-4 h-4 mr-2" />
-          ) : selectedPaymentMethod === "va" ? (
-            <CreditCard className="w-4 h-4 mr-2" />
-          ) : (
-            <Building2 className="w-4 h-4 mr-2" />
-          )}
-          {selectedPaymentMethod === "qris"
-            ? "Beli sekarang via QRIS"
-            : selectedPaymentMethod === "va"
-            ? "Beli sekarang via VA"
-            : "Beli sekarang via Transfer"}
-        </Button>
+        {selectedPaymentMethod === 'paypal' ? <PayPalButton productType="booster" productId={booster.boosterType} onSuccess={() => { queryClient.invalidateQueries(); navigate('/dashboard/billing'); }} /> : <E2PayButton productType="booster" productId={booster.boosterType} />}
 
         <PaymentDialog
           open={paymentDialog.open}
