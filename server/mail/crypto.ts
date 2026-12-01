@@ -10,7 +10,7 @@ import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "node:cr
  * to decrypt mail in order to deliver, search previews, and display it.
  */
 const PREFIX="cvenc1.";
-const PURPOSES = ["message-text","message-html","message-subject","thread-subject","reminder-title"] as const;
+const PURPOSES = ["message-text","message-html","message-subject","thread-subject","reminder-title","customer-auth-payload"] as const;
 export type MailSecretField = typeof PURPOSES[number];
 
 function masterKey():Buffer {

@@ -37,14 +37,15 @@ async function isolated(name:string,fn:(url:string,pool:pg.Pool)=>Promise<void>)
   const pool=new pg.Pool({connectionString:target.href,max:1});
   try{await fn(target.href,pool);}finally{
     await pool.end();
-    await admin.query(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=$1 AND pid<>pg_backend_pid()`,[target.pathname.slice(1)]);
+    // Let client.end() finish its normal PostgreSQL close handshake. Forcibly
+    // killing just-closed idle clients races pg-pool's asynchronous teardown.
     await admin.query(`DROP DATABASE "chatvice_mail_schema_${name}"`);
   }
 }
 test("isolated app installer initializes empty schema atomically and verifies immutable history",async()=>{
   await isolated("empty",async(url,pool)=>{
     const first=run(url);assert.equal(first.status,0,first.stderr);
-    assert.equal((await pool.query("SELECT count(*)::integer AS n FROM mail_schema_migrations")).rows[0].n,8);
+    assert.equal((await pool.query("SELECT count(*)::integer AS n FROM mail_schema_migrations")).rows[0].n,9);
     const column=await pool.query("SELECT column_default,is_nullable,udt_name FROM information_schema.columns WHERE table_name='mail_delivery_events' AND column_name='recipient_keys'");
     assert.deepEqual(column.rows,[{column_default:"'{}'::text[]",is_nullable:"NO",udt_name:"_text"}]);
     assert.equal((await pool.query("SELECT id FROM merchants")).rows[0].id,"mail_schema_ci");
@@ -86,7 +87,7 @@ test("installer upgrades only the exact immutable three-file prefix and preserve
     assert.equal(single.text_body,'preserved-single-ciphertext-fixture');
     assert.equal(multiple.status,'sent');assert.equal(multiple.folder,'sent');assert.equal(multiple.delivered_at,null);
     assert.equal(multiple.text_body,'preserved-multi-ciphertext-fixture');
-    assert.equal((await pool.query('SELECT count(*)::integer AS n FROM mail_schema_migrations')).rows[0].n,8);
+    assert.equal((await pool.query('SELECT count(*)::integer AS n FROM mail_schema_migrations')).rows[0].n,9);
     assert.equal(run(url).status,0);
   });
 });
@@ -136,7 +137,7 @@ test("the exact four-migration release upgrades to reminders without changing cr
   await pool.query(sql);await pool.query('INSERT INTO mail_schema_migrations(name,sha256,initial_tenant) VALUES($1,$2,$3)',[name,createHash('sha256').update(sql).digest('hex'),'mail_schema_ci']);
   const history=await pool.query('SELECT * FROM mail_schema_migrations ORDER BY name');
   assert.equal(run(url).status,0);
-  assert.deepEqual((await pool.query('SELECT * FROM mail_schema_migrations WHERE name<>ALL($1::text[]) ORDER BY name',[['20261101_chatvice_mail_reminders_v4.sql','20261105_chatvice_mail_onboarding_v5.sql','20261112_chatvice_mail_public_signup_v6.sql','20261113_chatvice_mail_unlimited_public_v7.sql']])).rows,history.rows);
+  assert.deepEqual((await pool.query('SELECT * FROM mail_schema_migrations WHERE name<>ALL($1::text[]) ORDER BY name',[['20261101_chatvice_mail_reminders_v4.sql','20261105_chatvice_mail_onboarding_v5.sql','20261112_chatvice_mail_public_signup_v6.sql','20261113_chatvice_mail_unlimited_public_v7.sql','20261201_chatvice_mail_customer_auth_v8.sql']])).rows,history.rows);
   assert.equal((await pool.query('SELECT count(*)::integer AS n FROM mail_reminders')).rows[0].n,0);
   assert.equal(run(url).status,0);
   await pool.query("DELETE FROM mail_schema_migrations WHERE name='20261101_chatvice_mail_reminders_v4.sql'");
@@ -157,10 +158,41 @@ test("the live five-migration release gains onboarding without modifying existin
   const history=await pool.query('SELECT * FROM mail_schema_migrations ORDER BY name');
   assert.equal(run(url).status,0);
   assert.deepEqual((await pool.query('SELECT * FROM mail_login_users')).rows,before.rows);
-  assert.deepEqual((await pool.query('SELECT * FROM mail_schema_migrations WHERE name<>ALL($1::text[]) ORDER BY name',[['20261105_chatvice_mail_onboarding_v5.sql','20261112_chatvice_mail_public_signup_v6.sql','20261113_chatvice_mail_unlimited_public_v7.sql']])).rows,history.rows);
+  assert.deepEqual((await pool.query('SELECT * FROM mail_schema_migrations WHERE name<>ALL($1::text[]) ORDER BY name',[['20261105_chatvice_mail_onboarding_v5.sql','20261112_chatvice_mail_public_signup_v6.sql','20261113_chatvice_mail_unlimited_public_v7.sql','20261201_chatvice_mail_customer_auth_v8.sql']])).rows,history.rows);
   assert.equal((await pool.query('SELECT count(*)::integer AS n FROM mail_mailbox_provisioning')).rows[0].n,0);
   assert.equal(run(url).status,0);
   await pool.query("DELETE FROM mail_schema_migrations WHERE name='20261105_chatvice_mail_onboarding_v5.sql'");
   assert.notEqual(run(url).status,0,'unrecorded onboarding tables must be refused');
+ });
+});
+
+test("the live eight-file v7 history gains only isolated authentication delivery tables",async()=>{
+ await isolated('customer_auth_v8',async(url,pool)=>{
+  await legacy(pool);
+  for(const name of ['20261027_chatvice_mail_delivery_recipients_v3.sql','20261101_chatvice_mail_reminders_v4.sql',
+    '20261105_chatvice_mail_onboarding_v5.sql','20261112_chatvice_mail_public_signup_v6.sql',
+    '20261113_chatvice_mail_unlimited_public_v7.sql']){
+   const sql=readFileSync('migrations/'+name,'utf8');await pool.query(sql);
+   await pool.query('INSERT INTO mail_schema_migrations(name,sha256,initial_tenant) VALUES($1,$2,$3)',
+    [name,createHash('sha256').update(sql).digest('hex'),'mail_schema_ci']);
+  }
+  const history=(await pool.query('SELECT * FROM mail_schema_migrations ORDER BY name')).rows;
+  const login=randomUUID();
+  await pool.query(`INSERT INTO mail_login_users(id,tenant_id,user_id,email,password_hash)
+    VALUES($1,'mail_schema_ci','existing-auth-ci','existing@example.invalid','scrypt1.unchanged-fixture')`,[login]);
+  const accounts=(await pool.query('SELECT * FROM mail_login_users')).rows;
+  await pool.query('CREATE TABLE mail_customer_auth_nonces(nonce uuid PRIMARY KEY)');
+  assert.notEqual(run(url).status,0,'unrecorded delivery tables must not be adopted');
+  assert.equal((await pool.query('SELECT count(*)::integer n FROM mail_schema_migrations')).rows[0].n,8);
+  await pool.query('DROP TABLE mail_customer_auth_nonces');
+  const upgraded=run(url);assert.equal(upgraded.status,0,upgraded.stderr);
+  assert.deepEqual((await pool.query(`SELECT * FROM mail_schema_migrations
+    WHERE name<>'20261201_chatvice_mail_customer_auth_v8.sql' ORDER BY name`)).rows,history);
+  assert.deepEqual((await pool.query('SELECT * FROM mail_login_users')).rows,accounts);
+  assert.equal((await pool.query('SELECT count(*)::integer n FROM mail_customer_auth_deliveries')).rows[0].n,0);
+  assert.equal((await pool.query('SELECT count(*)::integer n FROM mail_customer_auth_nonces')).rows[0].n,0);
+  assert.equal(run(url).status,0,'upgrade must remain idempotent');
+  await pool.query("DELETE FROM mail_schema_migrations WHERE name='20261201_chatvice_mail_customer_auth_v8.sql'");
+  assert.notEqual(run(url).status,0,'missing v8 history cannot be silently reconstructed');
  });
 });

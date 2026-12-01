@@ -9,6 +9,7 @@ import {registerMailActivation,startMailProvisioningWorker} from "./onboarding";
 import {registerMailPublicSignup,publicSignupConfigured} from "./public-signup";
 import {registerMailRouterLookup} from "./router";
 import {registerMailRouterRaw} from "./router-raw";
+import {registerCustomerAuthDelivery,customerAuthConfigured,startCustomerAuthOutboxWorker} from "./customer-auth";
 const origin=process.env.CHATVICE_MAIL_APP_ORIGIN||"";
 if(process.env.CHATVICE_MAIL_APP_ROLE!=="isolated-mail" ||
    !/^https:\/\/[a-z0-9.-]+$/.test(origin) ||
@@ -39,11 +40,17 @@ app.get("/health",async(_req,res)=>{
     await pool.query("SELECT id FROM mail_reminders LIMIT 0");
     if(process.env.CHATVICE_MAIL_ONBOARDING_ENABLED==="true")await pool.query("SELECT mailbox_id FROM mail_mailbox_provisioning LIMIT 0");
     if(publicSignupConfigured())await pool.query("SELECT token_hash FROM mail_public_signups LIMIT 0");
+    if(process.env.CHATVICE_MAIL_CUSTOMER_AUTH_ENABLED==="true"){
+      if(!customerAuthConfigured())throw new Error("Authentication delivery configuration required");
+      await pool.query("SELECT id FROM mail_customer_auth_deliveries LIMIT 0");
+      await pool.query("SELECT nonce FROM mail_customer_auth_nonces LIMIT 0");
+    }
     res.json({status:"ok",service:"chatvice-mail"});
   }catch{res.status(503).json({status:"unavailable",service:"chatvice-mail"});}
 });
 registerMailRouterLookup(app);
 registerMailRouterRaw(app);
+registerCustomerAuthDelivery(app);
 app.use(express.json({limit:"2mb",verify:(req,_res,buf)=>{req.rawBody=Buffer.from(buf)}}));
 registerMailLogin(app,pool,origin,process.env.CHATVICE_MAIL_SESSION_SECRET||"");
 registerMailActivation(app);
@@ -58,7 +65,7 @@ app.use((_err:unknown,_req:express.Request,res:express.Response,_next:express.Ne
   res.status(400).json({error:"Mail request could not be processed"}));
 const port=Number(process.env.PORT||"5000");
 const server=app.listen(port,"0.0.0.0",()=>{
-  console.log("[Mail] isolated app listening");startMailOutboxWorker();startMailProvisioningWorker();
+  console.log("[Mail] isolated app listening");startMailOutboxWorker();startMailProvisioningWorker();startCustomerAuthOutboxWorker();
 });
 function shutdown(){server.close(()=>pool.end().finally(()=>process.exit(0)));}
 process.once("SIGTERM",shutdown);process.once("SIGINT",shutdown);

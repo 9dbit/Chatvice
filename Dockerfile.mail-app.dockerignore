@@ -36,3 +36,5 @@
 **/dist
 
 !migrations/20261113_chatvice_mail_unlimited_public_v7.sql
+
+!migrations/20261201_chatvice_mail_customer_auth_v8.sql
