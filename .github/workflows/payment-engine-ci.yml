@@ -1,0 +1,68 @@
+name: Chatvice payment engine
+
+on:
+  pull_request:
+    branches: [main, feat/railway-migration-safety]
+    paths:
+      - "server/payments/**"
+      - "server/__tests__/payment-engine.integration.test.ts"
+      - "server/routes.ts"
+      - "server/index.ts"
+      - "server/twelvePay*.ts"
+      - "client/src/components/payments/**"
+      - "client/src/components/PayPalButton.tsx"
+      - "client/src/pages/dashboard/**"
+      - "client/src/pages/admin/dashboard.tsx"
+      - "migrations/20261201_payment_engine.sql"
+      - "script/payment-engine-migrate.mjs"
+      - "script/chatvice-release-preflight*"
+      - "scripts/payment-browser.mjs"
+      - "package*.json"
+      - ".github/workflows/payment-engine-ci.yml"
+  push:
+    branches: [feat/chatvice-email-payments-20261201]
+
+permissions:
+  contents: read
+
+jobs:
+  payments:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: chatvice_test
+          POSTGRES_PASSWORD: synthetic_ci_only
+          POSTGRES_DB: chatvice_payments_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U chatvice_test -d chatvice_payments_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql://chatvice_test:synthetic_ci_only@127.0.0.1:5432/chatvice_payments_test
+      PAYMENTS_TEST_DATABASE_URL: postgresql://chatvice_test:synthetic_ci_only@127.0.0.1:5432/chatvice_payments_test
+      NODE_ENV: test
+      ENABLE_BACKGROUND_JOBS: "false"
+      PUPPETEER_SKIP_DOWNLOAD: "true"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - name: Install locked dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Verify payment integrity and recovery on disposable PostgreSQL
+        run: node --import tsx --test server/__tests__/payment-engine.integration.test.ts
+      - name: Verify read-only release checks never send mail or create payments
+        run: node --test script/chatvice-release-preflight.test.mjs
+      - name: Install browser for synthetic payment tests
+        run: npx playwright install --with-deps chromium
+      - name: Verify payment screens without contacting providers
+        run: node scripts/payment-browser.mjs
+      - name: Build the integrated production application
+        run: node --import tsx script/build.ts
