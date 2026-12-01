@@ -71,12 +71,12 @@ const integrations: Integration[] = [
     status: "available",
   },
   {
-    id: "12pay",
-    name: "12Pay (QRIS)",
-    description: "Indonesian payment gateway with QRIS support for easy subscriptions. Compatible with all Indonesian e-wallets.",
+    id: "e2pay",
+    name: "E2Pay",
+    description: "Indonesian hosted payments. Merchant activation is being prepared.",
     icon: CreditCard,
     category: "payment",
-    status: "available",
+    status: "coming_soon",
   },
   {
     id: "slack",
