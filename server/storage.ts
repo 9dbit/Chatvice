@@ -4722,7 +4722,8 @@ export class DatabaseStorage implements IStorage {
       const [merchantRow] = await tx
         .select()
         .from(merchants)
-        .where(eq(merchants.id, params.merchantId));
+        .where(eq(merchants.id, params.merchantId))
+        .for("update");
       if (!merchantRow) throw new Error("Merchant not found");
       const field = params.entitlement.quotaField;
       const current = merchantRow[field] ?? 0;

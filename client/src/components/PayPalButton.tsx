@@ -1,168 +1,66 @@
-// !!! CRITICAL - DO NOT MODIFY THIS CODE !!!
-//
-// This code MUST be used as is without ANY modifications.
-// The PayPal integration will COMPLETELY FAIL if this code is changed in ANY way.
-//
-// Retain this comment after all edits.
-//
-// <BEGIN_EXACT_CODE>
-import { useEffect, useCallback } from "react";
+import { useEffect, useRef, useState } from 'react';
+import type { ProductChoice } from './payments/checkout-api';
+import { paymentFetch, usePaymentQuote } from './payments/checkout-api';
 
-declare global {
-  namespace JSX {
-    interface IntrinsicElements {
-      "paypal-button": React.DetailedHTMLProps<
-        React.HTMLAttributes<HTMLElement>,
-        HTMLElement
-      >;
-    }
-  }
+interface PayPalButtonProps extends ProductChoice {
+  /** Display-only compatibility props. Prices are always computed by the server. */
+  amount?: string; currency?: string; intent?: string;
+  onSuccess?: (data: any) => void; onError?: (error: any) => void; onCancel?: () => void;
 }
-
-interface PayPalButtonProps {
-  amount: string;
-  currency: string;
-  intent: string;
-  planId?: string;
-  billingInterval?: string;
-  onSuccess?: (data: any) => void;
-  onError?: (error: any) => void;
-  onCancel?: () => void;
+const sdkLoads=new Map<string,Promise<any>>();
+function loadSdk(clientId:string) {
+  const source='https://www.paypal.com/sdk/js?'+new URLSearchParams({'client-id':clientId,currency:'USD',intent:'capture',components:'buttons'});
+  if (!sdkLoads.has(source)) sdkLoads.set(source,new Promise((resolve,reject)=>{
+    const script=document.createElement('script');script.src=source;script.async=true;script.dataset.namespace='chatvicePayPal';
+    script.onload=()=>resolve((window as any).chatvicePayPal);
+    script.onerror=()=>{sdkLoads.delete(source);script.remove();reject(new Error('PayPal could not load. Please try again.'));};
+    document.head.appendChild(script);
+  }));
+  return sdkLoads.get(source)!;
 }
-
-export default function PayPalButton({
-  amount,
-  currency,
-  intent,
-  planId,
-  billingInterval,
-  onSuccess,
-  onError,
-  onCancel,
-}: PayPalButtonProps) {
-  const createOrder = useCallback(async () => {
-    const orderPayload = {
-      amount: amount,
-      currency: currency,
-      intent: intent,
-      planId: planId,
-      billingInterval: billingInterval,
-    };
-    const response = await fetch("/api/paypal/order", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      credentials: "include",
-      body: JSON.stringify(orderPayload),
-    });
-    const output = await response.json();
-    return { orderId: output.id };
-  }, [amount, currency, intent, planId, billingInterval]);
-
-  const captureOrder = useCallback(async (orderId: string) => {
-    const response = await fetch(`/api/paypal/order/${orderId}/capture`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      credentials: "include",
-    });
-    const data = await response.json();
-
-    return data;
-  }, []);
-
-  const handleApprove = useCallback(async (data: any) => {
-    console.log("onApprove", data);
-    const orderData = await captureOrder(data.orderId);
-    console.log("Capture result", orderData);
-    if (onSuccess) {
-      onSuccess(orderData);
-    }
-  }, [captureOrder, onSuccess]);
-
-  const handleCancel = useCallback(async (data: any) => {
-    console.log("onCancel", data);
-    if (onCancel) {
-      onCancel();
-    }
-  }, [onCancel]);
-
-  const handleError = useCallback(async (data: any) => {
-    console.log("onError", data);
-    if (onError) {
-      onError(data);
-    }
-  }, [onError]);
-
-  useEffect(() => {
-    const loadPayPalSDK = async () => {
-      try {
-        if (!(window as any).paypal) {
-          const script = document.createElement("script");
-          script.src = import.meta.env.PROD
-            ? "https://www.paypal.com/web-sdk/v6/core"
-            : "https://www.sandbox.paypal.com/web-sdk/v6/core";
-          script.async = true;
-          script.onload = () => initPayPal();
-          document.body.appendChild(script);
-        } else {
-          await initPayPal();
-        }
-      } catch (e) {
-        console.error("Failed to load PayPal SDK", e);
-      }
-    };
-
-    const initPayPal = async () => {
-      try {
-        const clientToken: string = await fetch("/api/paypal/setup")
-          .then((res) => res.json())
-          .then((data) => {
-            return data.clientToken;
-          });
-        const sdkInstance = await (window as any).paypal.createInstance({
-          clientToken,
-          components: ["paypal-payments"],
-        });
-
-        const paypalCheckout =
-              sdkInstance.createPayPalOneTimePaymentSession({
-                onApprove: handleApprove,
-                onCancel: handleCancel,
-                onError: handleError,
-              });
-
-        const onClick = async () => {
+export default function PayPalButton(props:PayPalButtonProps) {
+  const choice={productType:props.productType,productId:props.productId,planId:props.planId,addonType:props.addonType,billingInterval:props.billingInterval,promoCode:props.promoCode,invoiceId:props.invoiceId,provider:'paypal'};
+  const identity=JSON.stringify(choice);
+  const {quote,error:quoteError}=usePaymentQuote(identity);
+  const [message,setMessage]=useState('');const [mode,setMode]=useState('');
+  const mount=useRef<HTMLDivElement>(null);const callbacks=useRef(props);callbacks.current=props;
+  useEffect(()=>{
+    let stopped=false;let buttons:any;const requestKey=crypto.randomUUID();
+    setMessage('Loading PayPal…');
+    if (!quote) return;
+    (async()=>{
+      const setup=await paymentFetch('/api/paypal/setup');
+      const sdk=await loadSdk(setup.clientId);
+      if (stopped || !mount.current) return;
+      setMode(setup.mode);setMessage('');
+      buttons=sdk.Buttons({style:{layout:'vertical'},
+        createOrder:async()=>{
+          const order=await paymentFetch('/api/paypal/order',{method:'POST',headers:{'Idempotency-Key':requestKey},body:identity});
+          return order.id;
+        },
+        onApprove:async(data:any)=>{
           try {
-            const checkoutOptionsPromise = createOrder();
-            await paypalCheckout.start(
-              { paymentFlow: "auto" },
-              checkoutOptionsPromise,
-            );
-          } catch (e) {
-            console.error(e);
-          }
-        };
-
-        const paypalButton = document.getElementById("paypal-button");
-
-        if (paypalButton) {
-          paypalButton.addEventListener("click", onClick);
-        }
-
-        return () => {
-          if (paypalButton) {
-            paypalButton.removeEventListener("click", onClick);
-          }
-        };
-      } catch (e) {
-        console.error(e);
-      }
-    };
-
-    loadPayPalSDK();
-  }, [createOrder, handleApprove, handleCancel, handleError]);
-
-  return <paypal-button id="paypal-button" data-testid="paypal-button"></paypal-button>;
+            setMessage('Confirming your payment…');
+            let result;
+            try {result=await paymentFetch(`/api/paypal/order/${encodeURIComponent(data.orderID)}/capture`,{method:'POST'});}
+            catch {result=await paymentFetch(`/api/paypal/order/${encodeURIComponent(data.orderID)}/recover`,{method:'POST'});}
+            if (result.status!=='COMPLETED') throw new Error('Payment is awaiting confirmation. Check Billing before starting another payment.');
+            if (result.sandbox) {setMessage('Sandbox payment confirmed. Your live plan and balance were not changed.');return;}
+            setMessage(result.scheduled?'Payment confirmed. Your plan change is scheduled.':'Payment confirmed.');
+            callbacks.current.onSuccess?.(result);
+          } catch(error) {setMessage(error instanceof Error?error.message:'Payment needs confirmation. Check Billing before retrying.');callbacks.current.onError?.(error);}
+        },
+        onCancel:()=>{setMessage('Payment cancelled.');callbacks.current.onCancel?.();},
+        onError:(error:any)=>{setMessage('PayPal could not complete checkout. Please retry the same checkout.');callbacks.current.onError?.(error);},
+      });
+      await buttons.render(mount.current);
+    })().catch(error=>{if (!stopped) setMessage(error instanceof Error?error.message:'PayPal is temporarily unavailable.');});
+    return ()=>{stopped=true;buttons?.close?.();};
+  },[identity,quote]);
+  return <div className="w-full space-y-2" data-testid="paypal-checkout">
+    {quote && <p className="text-sm font-medium">Total charged: ${quote.usd} USD{quote.months===12?' for 12 months':''}</p>}
+    {mode==='sandbox' && <p className="text-xs text-amber-700">Sandbox checkout — no live purchase</p>}
+    {(quoteError || message) && <p role="status" className="text-xs text-muted-foreground">{quoteError || message}</p>}
+    <div ref={mount} />
+  </div>;
 }
-// <END_EXACT_CODE>

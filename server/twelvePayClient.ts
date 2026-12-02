@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import { storage } from './storage';
+import { moneyMinor } from './payments/protocol';
 import type { PaymentGateway } from '@shared/schema';
 
 let cachedGateway: PaymentGateway | null = null;
@@ -14,23 +15,18 @@ interface PaymentGatewayCredentials {
   environment: string;
 }
 
-async function getGatewayCredentials(): Promise<PaymentGatewayCredentials> {
-  if (cachedGateway && Date.now() - cacheTime < CACHE_TTL) {
-    return extractCredentials(cachedGateway);
+async function getGatewayCredentials(externalOrderId?: string): Promise<PaymentGatewayCredentials> {
+  if (externalOrderId) {
+    const { legacyGatewayForOrder } = await import('./payments/legacy');
+    return extractCredentials(await legacyGatewayForOrder(externalOrderId));
   }
-  
-  const gateway = await storage.getDefaultPaymentGateway();
-  if (!gateway) {
-    throw new Error('No default payment gateway configured. Please configure a payment gateway in admin panel.');
-  }
-  
-  cachedGateway = gateway;
-  cacheTime = Date.now();
-  
+  if (!process.env.LEGACY_TWELVEPAY_GATEWAY_ID) throw new Error('12Pay is retired; legacy gateway mapping is required');
+  const gateway = await storage.getPaymentGateway(process.env.LEGACY_TWELVEPAY_GATEWAY_ID);
+  if (!gateway) throw new Error('Legacy 12Pay gateway not found');
   return extractCredentials(gateway);
 }
 
-function extractCredentials(gateway: PaymentGateway): PaymentGatewayCredentials {
+export function extractCredentials(gateway: PaymentGateway): PaymentGatewayCredentials {
   const config = gateway.config as Record<string, any> || {};
   
   let clientKey = config.clientKey || '';
@@ -89,13 +85,6 @@ function generateSignatureWithCredentials(payload: string, timestamp: string, cl
   const stringToSign = rawStringData.join('\n');
   const signature = crypto.createHmac('sha256', clientSecret).update(stringToSign).digest('hex');
   
-  console.log('Signature generation (12Pay format):', {
-    clientKeyPrefix: clientKey.substring(0, 15) + '...',
-    timestamp,
-    requestTarget,
-    digestPreview: bodyDigest.substring(0, 20) + '...',
-    signaturePreview: signature.substring(0, 20) + '...',
-  });
   return signature;
 }
 
@@ -246,613 +235,24 @@ export interface BalanceResponse {
 }
 
 export async function createQRISPayment(request: CreateQRISRequest): Promise<CreateQRISResponse> {
-  try {
-    const { clientKey, clientSecret, gatewayName, apiBaseUrl } = await getGatewayCredentials();
-    const timestamp = generateTimestamp();
-    
-    // QRIS: short window (5 min) — payment is instant via mobile banking/e-wallet scan.
-    const expiryMinutes = request.expiryMinutes || 5;
-    const expiryDate = new Date(Date.now() + expiryMinutes * 60 * 1000);
-    const wibOffset = 7 * 60 * 60 * 1000;
-    const expiredStr = new Date(expiryDate.getTime() + wibOffset).toISOString().replace('T', ' ').split('.')[0];
-    
-    const body = {
-      expired: expiredStr,
-      amount: request.amount,
-      customer_phone: '081200000000',
-      customer_email: request.customerEmail || 'customer@example.com',
-      customer_name: request.customerName || 'Customer',
-      url_callback: request.callbackUrl || '',
-      identifier_id: request.orderId,
-    };
-
-    const payload = JSON.stringify(body);
-    const requestTarget = '/partner/create/qris';
-    const signature = generateSignatureWithCredentials(payload, timestamp, clientKey, clientSecret, requestTarget);
-
-    console.log('Creating QRIS payment:', {
-      gatewayName,
-      url: `${apiBaseUrl}${requestTarget}`,
-      hasClientKey: !!clientKey,
-      clientKeyLength: clientKey?.length,
-      timestamp,
-      hasSignature: !!signature,
-      body: body,
-    });
-
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 30000);
-    
-    let response: Response;
-    try {
-      response = await fetch(`${apiBaseUrl}${requestTarget}`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Client-key': clientKey,
-          'Request-Timestamp': timestamp,
-          'Signature': signature,
-        },
-        body: payload,
-        signal: controller.signal,
-      });
-    } catch (fetchError: any) {
-      clearTimeout(timeoutId);
-      if (fetchError.name === 'AbortError') {
-        console.error('QRIS request timeout after 30 seconds');
-        return {
-          success: false,
-          gatewayName,
-          error: 'Request timeout - payment gateway tidak merespons dalam 30 detik',
-        };
-      }
-      console.error('QRIS fetch error:', fetchError.message);
-      return {
-        success: false,
-        gatewayName,
-        error: `Connection error: ${fetchError.message}`,
-      };
-    }
-    clearTimeout(timeoutId);
-
-    let data: any;
-    let rawText: string = '';
-    try {
-      rawText = await response.text();
-      data = JSON.parse(rawText);
-    } catch {
-      console.error(`${gatewayName} QRIS response not valid JSON. HTTP ${response.status}. Raw:`, rawText.substring(0, 500));
-      return {
-        success: false,
-        gatewayName,
-        error: `HTTP ${response.status}: Response bukan JSON valid — ${rawText.substring(0, 200)}`,
-      };
-    }
-
-    console.log(`\n========== ${gatewayName} QRIS FULL RESPONSE ==========`);
-    console.log('HTTP Status:', response.status);
-    console.log('Response JSON:', JSON.stringify(data, null, 2));
-    console.log('Response Keys:', Object.keys(data));
-    console.log('================================================\n');
-
-    const isErrorStatus = !response.ok
-      || data.status === 'error'
-      || data.status === 'failed'
-      || data.success === false
-      || (typeof data.status === 'number' && data.status !== 200)
-      || (typeof data.status === 'string' && data.status !== '200' && data.status !== 'success' && data.status !== 'ok');
-
-    if (isErrorStatus) {
-      console.error(`${gatewayName} QRIS creation error response:`, JSON.stringify(data));
-      const errorsField = Array.isArray(data.errors)
-        ? data.errors.map((e: any) => typeof e === 'string' ? e : (e.message || e.msg || e.detail || e.description || JSON.stringify(e))).join('; ')
-        : (typeof data.errors === 'string' ? data.errors : null);
-      const errorMsg =
-        toStr(data.message) ||
-        toStr(data.error) ||
-        toStr(data.responseMessage) ||
-        toStr(data.errorMessage) ||
-        toStr(data.error_message) ||
-        toStr(data.msg) ||
-        toStr(data.description) ||
-        toStr(data.detail) ||
-        errorsField ||
-        toStr(data.code) ||
-        toStr(data.reason) ||
-        JSON.stringify(data) ||
-        (data.status ? `Status: ${data.status}` : null) ||
-        'Failed to create QRIS';
-      return {
-        success: false,
-        gatewayName,
-        error: `[12Pay] ${errorMsg}`,
-        message: data.message,
-      };
-    }
-    
-    const responseData = data.data || data;
-    
-    // Log all available fields for debugging
-    console.log(`${gatewayName} QRIS responseData fields:`, Object.keys(responseData));
-    
-    const qrisImageUrl = responseData.imageqris || 
-                         responseData.image_qris || 
-                         responseData.qris_image || 
-                         responseData.qris_image_url || 
-                         responseData.qr_url || 
-                         responseData.qr_image ||
-                         responseData.qris_url ||
-                         responseData.image_url ||
-                         responseData.url ||
-                         '';
-    
-    const qrisString = responseData.qris_text || 
-                       responseData.qris_string || 
-                       responseData.qr_string ||
-                       responseData.qris ||
-                       responseData.qr ||
-                       '';
-    
-    console.log(`${gatewayName} QRIS extracted values:`, {
-      qrisImageUrl: qrisImageUrl ? qrisImageUrl.substring(0, 50) + '...' : 'EMPTY',
-      qrisString: qrisString ? qrisString.substring(0, 20) + '...' : 'EMPTY',
-      transactionId: responseData.identifier_id || responseData.transaction_id || request.orderId,
-    });
-    
-    return {
-      success: true,
-      gatewayName,
-      data: {
-        transactionId: responseData.identifier_id || responseData.transaction_id || request.orderId,
-        orderId: request.orderId,
-        qrisString,
-        qrisImageUrl,
-        amount: request.amount,
-        expiryTime: responseData.expired || responseData.expiry_time || expiredStr,
-        status: 'PENDING',
-      },
-    };
-  } catch (error: any) {
-    console.error('QRIS payment request error:', error);
-    return {
-      success: false,
-      error: error.message || 'Network error',
-    };
-  }
+  return { success: false, gatewayName: '12Pay (retired)', error: '12Pay checkout is retired. Select PayPal or E2Pay.' };
 }
 
 export async function createVAPayment(request: CreateVARequest): Promise<CreateVAResponse> {
-  try {
-    const { clientKey, clientSecret, gatewayName, apiBaseUrl } = await getGatewayCredentials();
-    const timestamp = generateTimestamp();
-    
-    // Virtual Account: 30 min default (customer needs time to log into m-banking).
-    const expiryMinutes = request.expiryMinutes || 30;
-    const expiryDate = new Date(Date.now() + expiryMinutes * 60 * 1000);
-    const wibOffset = 7 * 60 * 60 * 1000;
-    const expiredStr = new Date(expiryDate.getTime() + wibOffset).toISOString().replace('T', ' ').split('.')[0];
-    
-    const body = {
-      expired: expiredStr,
-      amount: request.amount,
-      customer_phone: '081200000000',
-      customer_email: request.customerEmail || 'customer@example.com',
-      bank_code: request.bankCode,
-      customer_name: request.customerName || 'Customer',
-      remark: request.description || 'Subscription Payment',
-      url_callback: request.callbackUrl || '',
-      identifier_id: request.orderId,
-    };
-
-    const payload = JSON.stringify(body);
-    const requestTarget = '/partner/create/va';
-    const signature = generateSignatureWithCredentials(payload, timestamp, clientKey, clientSecret, requestTarget);
-
-    console.log('Creating VA payment:', {
-      gatewayName,
-      url: `${apiBaseUrl}${requestTarget}`,
-      bankCode: request.bankCode,
-      amount: request.amount,
-      requestBody: body,
-    });
-
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 30000);
-    
-    let response: Response;
-    try {
-      response = await fetch(`${apiBaseUrl}${requestTarget}`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Client-key': clientKey,
-          'Request-Timestamp': timestamp,
-          'Signature': signature,
-        },
-        body: payload,
-        signal: controller.signal,
-      });
-    } catch (fetchError: any) {
-      clearTimeout(timeoutId);
-      if (fetchError.name === 'AbortError') {
-        console.error('VA request timeout after 30 seconds');
-        return {
-          success: false,
-          gatewayName,
-          error: 'Request timeout - payment gateway tidak merespons dalam 30 detik',
-        };
-      }
-      console.error('VA fetch error:', fetchError.message);
-      return {
-        success: false,
-        gatewayName,
-        error: `Connection error: ${fetchError.message}`,
-      };
-    }
-    clearTimeout(timeoutId);
-
-    let data: any;
-    let rawText: string = '';
-    try {
-      rawText = await response.text();
-      data = JSON.parse(rawText);
-    } catch {
-      console.error(`${gatewayName} VA response not valid JSON. HTTP ${response.status}. Raw:`, rawText.substring(0, 500));
-      return {
-        success: false,
-        gatewayName,
-        error: `HTTP ${response.status}: Response bukan JSON valid — ${rawText.substring(0, 200)}`,
-      };
-    }
-
-    console.log(`\n========== ${gatewayName} VA FULL RESPONSE ==========`);
-    console.log('HTTP Status:', response.status);
-    console.log('Response JSON:', JSON.stringify(data, null, 2));
-    console.log('Response Keys:', Object.keys(data));
-    console.log('================================================\n');
-
-    const isVAErrorStatus = !response.ok
-      || data.status === 'error'
-      || data.status === 'failed'
-      || data.success === false
-      || (typeof data.status === 'number' && data.status !== 200)
-      || (typeof data.status === 'string' && data.status !== '200' && data.status !== 'success' && data.status !== 'ok');
-
-    if (isVAErrorStatus) {
-      console.error(`${gatewayName} VA creation error response:`, JSON.stringify(data));
-      const errorsField = Array.isArray(data.errors)
-        ? data.errors.map((e: any) => typeof e === 'string' ? e : (e.message || e.msg || e.detail || e.description || JSON.stringify(e))).join('; ')
-        : (typeof data.errors === 'string' ? data.errors : null);
-      const errorMsg =
-        toStr(data.message) ||
-        toStr(data.error) ||
-        toStr(data.responseMessage) ||
-        toStr(data.errorMessage) ||
-        toStr(data.error_message) ||
-        toStr(data.msg) ||
-        toStr(data.description) ||
-        toStr(data.detail) ||
-        errorsField ||
-        toStr(data.code) ||
-        toStr(data.reason) ||
-        JSON.stringify(data) ||
-        (data.status ? `Status: ${data.status}` : null) ||
-        'Failed to create Virtual Account';
-      return {
-        success: false,
-        gatewayName,
-        error: `[12Pay] ${errorMsg}`,
-      };
-    }
-    
-    const responseData = data.data || data;
-    
-    const vaNumber = responseData.virtual_account || 
-                     responseData.va_number || 
-                     responseData.virtualAccountNumber || 
-                     responseData.account_number ||
-                     responseData.vaNumber ||
-                     responseData.no_va ||
-                     responseData.va;
-    
-    console.log(`${gatewayName} VA parsed data:`, {
-      vaNumber,
-      bankCode: request.bankCode,
-      identifierId: responseData.identifier_id,
-      expired: responseData.expired,
-      rawKeys: Object.keys(responseData),
-      allValues: responseData,
-    });
-    
-    if (!vaNumber) {
-      console.error(`${gatewayName} VA response missing VA number:`, responseData);
-      return {
-        success: false,
-        gatewayName,
-        error: 'Virtual Account number not returned from payment gateway',
-      };
-    }
-    
-    return {
-      success: true,
-      gatewayName,
-      data: {
-        transactionId: responseData.identifier_id || request.orderId,
-        orderId: request.orderId,
-        vaNumber: vaNumber,
-        bankCode: request.bankCode,
-        amount: request.amount,
-        expiryTime: responseData.expired || responseData.expiry_time,
-        status: 'PENDING',
-      },
-    };
-  } catch (error: any) {
-    console.error('VA payment request error:', error);
-    return {
-      success: false,
-      error: error.message || 'Network error',
-    };
-  }
+  return { success: false, gatewayName: '12Pay (retired)', error: '12Pay checkout is retired. Select PayPal or E2Pay.' };
 }
 
-// Bank Transfer is handled locally - we display static merchant bank account details
-// This creates a manual payment flow where merchant verifies the transfer
-// Bank account details are configured per merchant
-const MERCHANT_BANK_ACCOUNTS: Record<string, { accountNumber: string; accountName: string; bankName: string }> = {
-  'BNI': { accountNumber: '0123456789', accountName: 'PT Chatvice Indonesia', bankName: 'Bank Negara Indonesia (BNI)' },
-  'BRI': { accountNumber: '012345678901234', accountName: 'PT Chatvice Indonesia', bankName: 'Bank Rakyat Indonesia (BRI)' },
-  'MANDIRI': { accountNumber: '1234567890123', accountName: 'PT Chatvice Indonesia', bankName: 'Bank Mandiri' },
-  'BCA': { accountNumber: '1234567890', accountName: 'PT Chatvice Indonesia', bankName: 'Bank Central Asia (BCA)' },
-};
-
 export async function createBankTransferPayment(request: CreateBankTransferRequest): Promise<CreateBankTransferResponse> {
-  try {
-    const { gatewayName } = await getGatewayCredentials();
-    
-    // Bank Transfer / PayPal / Crypto: 60 min default (manual transfer needs more time).
-    const expiryMinutes = request.expiryMinutes || 60;
-    const expiryDate = new Date(Date.now() + expiryMinutes * 60 * 1000);
-    const expiredStr = expiryDate.toISOString().replace('T', ' ').split('.')[0];
-    
-    // Get merchant bank account based on selected bank
-    const bankAccount = MERCHANT_BANK_ACCOUNTS[request.bankCode];
-    
-    if (!bankAccount) {
-      console.error('Bank Transfer: Unknown bank code:', request.bankCode);
-      return {
-        success: false,
-        gatewayName,
-        error: `Bank ${request.bankCode} is not supported for bank transfer`,
-      };
-    }
-    
-    // Generate unique code for automatic transaction matching (3 digit random)
-    const uniqueCode = Math.floor(Math.random() * 900) + 100;
-    const totalAmount = request.amount + uniqueCode;
-    
-    console.log('Creating Bank Transfer payment (local):', {
-      gatewayName,
-      bankCode: request.bankCode,
-      amount: request.amount,
-      uniqueCode,
-      totalAmount,
-      orderId: request.orderId,
-    });
-    
-    return {
-      success: true,
-      gatewayName,
-      data: {
-        transactionId: request.orderId,
-        orderId: request.orderId,
-        accountNumber: bankAccount.accountNumber,
-        accountName: bankAccount.accountName,
-        bankCode: request.bankCode,
-        bankName: bankAccount.bankName,
-        amount: request.amount,
-        expiryTime: expiredStr,
-        status: 'PENDING',
-        uniqueCode: uniqueCode,
-        totalAmount: totalAmount,
-      },
-    };
-  } catch (error: any) {
-    console.error('Bank Transfer payment request error:', error);
-    return {
-      success: false,
-      error: error.message || 'Network error',
-    };
-  }
+  return { success: false, gatewayName: '12Pay (retired)', error: '12Pay checkout is retired. Select PayPal or E2Pay.' };
 }
 
 export async function createPaymentLinkPayment(request: CreatePaymentLinkRequest): Promise<CreatePaymentLinkResponse> {
-  try {
-    const { clientKey, clientSecret, gatewayName, apiBaseUrl } = await getGatewayCredentials();
-    const timestamp = generateTimestamp();
-    
-    const expiryMinutes = request.expiryMinutes || 1440;
-    const expiryDate = new Date(Date.now() + expiryMinutes * 60 * 1000);
-    const wibOffset = 7 * 60 * 60 * 1000;
-    const expiredStr = new Date(expiryDate.getTime() + wibOffset).toISOString().replace('T', ' ').split('.')[0];
-    
-    const body = {
-      expired: expiredStr,
-      amount: request.amount,
-      customer_phone: '081200000000',
-      customer_email: request.customerEmail || 'customer@example.com',
-      customer_name: request.customerName || 'Customer',
-      remark: request.description || 'Subscription Payment',
-      url_callback: request.callbackUrl || '',
-      identifier_id: request.orderId,
-    };
-
-    const payload = JSON.stringify(body);
-    const requestTarget = '/partner/create/paymentlink';
-    const signature = generateSignatureWithCredentials(payload, timestamp, clientKey, clientSecret, requestTarget);
-
-    console.log('Creating Payment Link:', {
-      gatewayName,
-      url: `${apiBaseUrl}${requestTarget}`,
-      amount: request.amount,
-      orderId: request.orderId,
-      requestBody: body,
-    });
-
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 30000);
-    
-    let response: Response;
-    try {
-      response = await fetch(`${apiBaseUrl}${requestTarget}`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Client-key': clientKey,
-          'Request-Timestamp': timestamp,
-          'Signature': signature,
-        },
-        body: payload,
-        signal: controller.signal,
-      });
-    } catch (fetchError: any) {
-      clearTimeout(timeoutId);
-      if (fetchError.name === 'AbortError') {
-        console.error('Payment Link request timeout after 30 seconds');
-        return {
-          success: false,
-          gatewayName,
-          error: 'Request timeout - payment gateway tidak merespons dalam 30 detik',
-        };
-      }
-      console.error('Payment Link fetch error:', fetchError.message);
-      return {
-        success: false,
-        gatewayName,
-        error: `Connection error: ${fetchError.message}`,
-      };
-    }
-    clearTimeout(timeoutId);
-
-    // Check content type before parsing
-    const contentType = response.headers.get('content-type') || '';
-    const responseText = await response.text();
-    
-    console.log(`\n========== ${gatewayName} PAYMENT LINK RAW RESPONSE ==========`);
-    console.log('HTTP Status:', response.status);
-    console.log('Content-Type:', contentType);
-    console.log('Response Preview:', responseText.substring(0, 500));
-    console.log('================================================\n');
-    
-    // Check if response is HTML (error page)
-    if (responseText.startsWith('<!DOCTYPE') || responseText.startsWith('<html') || contentType.includes('text/html')) {
-      console.error(`${gatewayName} Payment Link endpoint returned HTML - endpoint may not exist or not be configured`);
-      return {
-        success: false,
-        gatewayName,
-        error: 'Payment Link endpoint tidak tersedia. Silakan hubungi 12Pay untuk mengaktifkan fitur ini.',
-      };
-    }
-    
-    let data: any;
-    try {
-      data = JSON.parse(responseText);
-    } catch (parseError) {
-      console.error(`${gatewayName} Failed to parse response:`, parseError);
-      return {
-        success: false,
-        gatewayName,
-        error: 'Invalid response from payment gateway',
-      };
-    }
-    
-    console.log(`${gatewayName} PAYMENT LINK Parsed JSON:`, JSON.stringify(data, null, 2));
-    console.log('Response Keys:', Object.keys(data));
-    
-    const isPaymentLinkError = !response.ok
-      || data.status === 'error'
-      || data.status === 'failed'
-      || data.success === false
-      || (typeof data.status === 'number' && data.status !== 200)
-      || (typeof data.status === 'string' && data.status !== '200' && data.status !== 'success' && data.status !== 'ok');
-
-    if (isPaymentLinkError) {
-      console.error(`${gatewayName} Payment Link creation error:`, JSON.stringify(data));
-      const errorsField = Array.isArray(data.errors)
-        ? data.errors.map((e: any) => typeof e === 'string' ? e : (e.message || e.msg || e.detail || e.description || JSON.stringify(e))).join('; ')
-        : (typeof data.errors === 'string' ? data.errors : null);
-      const errorMsg =
-        toStr(data.message) ||
-        toStr(data.error) ||
-        toStr(data.responseMessage) ||
-        toStr(data.errorMessage) ||
-        toStr(data.error_message) ||
-        toStr(data.msg) ||
-        toStr(data.description) ||
-        toStr(data.detail) ||
-        errorsField ||
-        toStr(data.code) ||
-        toStr(data.reason) ||
-        JSON.stringify(data) ||
-        (data.status ? `Status: ${data.status}` : null) ||
-        'Failed to create Payment Link';
-      return {
-        success: false,
-        gatewayName,
-        error: `[12Pay] ${errorMsg}`,
-      };
-    }
-    
-    const responseData = data.data || data;
-    
-    // Extract payment URL from various possible field names
-    const paymentUrl = responseData.payment_url || 
-                       responseData.paymentUrl || 
-                       responseData.url || 
-                       responseData.link_url ||
-                       responseData.checkout_url ||
-                       responseData.redirect_url ||
-                       '';
-    
-    console.log(`${gatewayName} Payment Link parsed data:`, {
-      paymentUrl,
-      identifierId: responseData.identifier_id,
-      expired: responseData.expired,
-      rawKeys: Object.keys(responseData),
-    });
-    
-    if (!paymentUrl) {
-      console.error(`${gatewayName} Payment Link response missing URL:`, responseData);
-      return {
-        success: false,
-        gatewayName,
-        error: 'Payment URL not returned from payment gateway',
-      };
-    }
-    
-    return {
-      success: true,
-      gatewayName,
-      data: {
-        transactionId: responseData.identifier_id || request.orderId,
-        orderId: request.orderId,
-        paymentUrl: paymentUrl,
-        amount: request.amount,
-        expiryTime: responseData.expired || responseData.expiry_time || expiredStr,
-        status: 'PENDING',
-      },
-    };
-  } catch (error: any) {
-    console.error('Payment Link request error:', error);
-    return {
-      success: false,
-      error: error.message || 'Network error',
-    };
-  }
+  return { success: false, gatewayName: '12Pay (retired)', error: '12Pay checkout is retired. Select PayPal or E2Pay.' };
 }
 
-export async function checkPaymentStatus(transactionId: string): Promise<PaymentStatusResponse> {
+export async function checkPaymentStatus(transactionId: string, externalOrderId = transactionId): Promise<PaymentStatusResponse> {
   try {
-    const { clientKey, apiBaseUrl } = await getGatewayCredentials();
+    const { clientKey, apiBaseUrl } = await getGatewayCredentials(externalOrderId);
 
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 15000);
@@ -865,6 +265,7 @@ export async function checkPaymentStatus(transactionId: string): Promise<Payment
           'Client-key': clientKey,
         },
         signal: controller.signal,
+        redirect: 'error',
       });
     } catch (fetchError: any) {
       clearTimeout(timeoutId);
@@ -899,8 +300,6 @@ export async function checkPaymentStatus(transactionId: string): Promise<Payment
       };
     }
 
-    console.log('Payment status check response:', JSON.stringify(data));
-
     if (!response.ok || (typeof data.status === 'number' && data.status !== 200)) {
       console.warn('Payment status API error:', data);
       return {
@@ -910,7 +309,14 @@ export async function checkPaymentStatus(transactionId: string): Promise<Payment
     }
     
     const responseData = data.data || data;
-    const rawStatus = (responseData.status || '').toUpperCase();
+    const returnedReference = typeof responseData.identifier_id === 'string'
+      ? responseData.identifier_id
+      : Number.isSafeInteger(responseData.identifier_id) ? String(responseData.identifier_id) : null;
+    if (returnedReference !== transactionId) {
+      return { success: false, error: 'Payment reference does not match the stored legacy order' };
+    }
+    const amount = moneyMinor(responseData.amount, 'IDR');
+    const rawStatus = typeof responseData.status === 'string' ? responseData.status.toUpperCase() : '';
     const normalizedStatus: 'PENDING' | 'WAITING_FOR_PAYMENT' | 'PAID' | 'SETTLED' | 'EXPIRED' | 'CANCELLED' | 'FAILED' =
       rawStatus === 'PAID' ? 'PAID' :
       rawStatus === 'SETTLED' ? 'SETTLED' :
@@ -923,9 +329,9 @@ export async function checkPaymentStatus(transactionId: string): Promise<Payment
     return {
       success: true,
       data: {
-        transactionId: responseData.identifier_id || transactionId,
-        orderId: responseData.identifier_id || transactionId,
-        amount: parseFloat(responseData.amount) || 0,
+        transactionId: returnedReference,
+        orderId: externalOrderId,
+        amount,
         status: normalizedStatus,
         paidAt: responseData.transaction_time,
         paymentMethod: responseData.payment_code || responseData.bank_name,
@@ -980,94 +386,20 @@ export async function getBalance(): Promise<BalanceResponse> {
   }
 }
 
-export function verifyWebhookSignature(
-  payload: string,
-  timestamp: string,
-  receivedSignature: string
-): boolean {
-  const { clientKey, clientSecret } = cachedGateway 
-    ? extractCredentials(cachedGateway)
-    : { clientKey: process.env.TWELVEPAY_CLIENT_KEY || '', clientSecret: process.env.TWELVEPAY_CLIENT_SECRET || '' };
-  
-  const webhookTarget = '/webhook/callback';
-  const expectedSignature = generateSignatureWithCredentials(payload, timestamp, clientKey, clientSecret, webhookTarget);
-  
+// Raw bytes and an immutable order binding are mandatory; the old synchronous
+// verifier has been retired to prevent accidental use of cached default keys.
+export function verifyWebhookSignature(_payload: string, _timestamp: string, _signature: string): boolean { return false; }
+
+export async function verifyWebhookSignatureAsync(rawPayload: string | Buffer, timestamp: string, receivedSignature: string, webhookPath = '/webhook/twelvepay', externalOrderId = ''): Promise<boolean> {
   try {
-    return crypto.timingSafeEqual(
-      Buffer.from(expectedSignature),
-      Buffer.from(receivedSignature)
-    );
-  } catch {
-    return false;
-  }
+    const { verifyLegacySignature } = await import('./payments/legacy');
+    return await verifyLegacySignature(rawPayload, timestamp, receivedSignature, webhookPath, externalOrderId);
+  } catch { return false; }
 }
 
-/**
- * Async version of webhook signature verification — loads gateway credentials
- * from database so it works even when the in-memory cache is cold.
- * @param rawPayload  The exact raw request body bytes (as string/Buffer) received from 12Pay
- * @param timestamp   Value of the Request-Timestamp header sent by 12Pay
- * @param receivedSignature  Value of the Signature header sent by 12Pay
- * @param webhookPath  The URL path 12Pay was configured to POST to (e.g. "/webhook/twelvepay")
- * Returns false (invalid) if credentials cannot be loaded or signature doesn't match.
- */
-export async function verifyWebhookSignatureAsync(
-  rawPayload: string | Buffer,
-  timestamp: string,
-  receivedSignature: string,
-  webhookPath: string = '/webhook/twelvepay',
-): Promise<boolean> {
-  try {
-    const { clientKey, clientSecret } = await getGatewayCredentials();
-    const payloadStr = Buffer.isBuffer(rawPayload) ? rawPayload.toString('utf8') : rawPayload;
-    const expectedSignature = generateSignatureWithCredentials(payloadStr, timestamp, clientKey, clientSecret, webhookPath);
-    return crypto.timingSafeEqual(
-      Buffer.from(expectedSignature),
-      Buffer.from(receivedSignature)
-    );
-  } catch {
-    return false;
-  }
-}
-
-export async function isPaymentGatewayConfigured(): Promise<boolean> {
-  try {
-    const gateway = await storage.getDefaultPaymentGateway();
-    if (!gateway) return false;
-    
-    const config = gateway.config as Record<string, any> || {};
-    
-    let hasClientKey = !!config.clientKey;
-    let hasClientSecret = !!config.clientSecret;
-    
-    if (!hasClientKey && gateway.clientKeyEnvVar) {
-      if (gateway.clientKeyEnvVar.startsWith('CK-') || gateway.clientKeyEnvVar.includes('-')) {
-        hasClientKey = true;
-      } else {
-        hasClientKey = !!process.env[gateway.clientKeyEnvVar];
-      }
-    }
-    if (!hasClientSecret && gateway.clientSecretEnvVar) {
-      if (gateway.clientSecretEnvVar.startsWith('SK-') || gateway.clientSecretEnvVar.includes('-')) {
-        hasClientSecret = true;
-      } else {
-        hasClientSecret = !!process.env[gateway.clientSecretEnvVar];
-      }
-    }
-    
-    console.log(`Payment gateway "${gateway.name}" configuration check:`, { hasClientKey, hasClientSecret });
-    return hasClientKey && hasClientSecret;
-  } catch {
-    return false;
-  }
-}
-
-export function isTwelvePayConfigured(): boolean {
-  const hasClientKey = !!process.env.TWELVEPAY_CLIENT_KEY;
-  const hasClientSecret = !!process.env.TWELVEPAY_CLIENT_SECRET;
-  console.log('12Pay configuration check (env vars):', { hasClientKey, hasClientSecret });
-  return hasClientKey && hasClientSecret;
-}
+// Kept for historical imports; new 12Pay initiation is permanently retired.
+export async function isPaymentGatewayConfigured(): Promise<boolean> { return false; }
+export function isTwelvePayConfigured(): boolean { return false; }
 
 export function convertToIDR(usdAmount: number): number {
   const exchangeRate = 15500;
@@ -1083,11 +415,4 @@ export function formatIDR(amount: number): string {
   }).format(amount);
 }
 
-export async function getActiveGatewayName(): Promise<string> {
-  try {
-    const gateway = await storage.getDefaultPaymentGateway();
-    return gateway?.name || 'Payment Gateway';
-  } catch {
-    return 'Payment Gateway';
-  }
-}
+export async function getActiveGatewayName(): Promise<string> { return '12Pay (legacy)'; }

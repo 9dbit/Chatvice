@@ -1,4 +1,4 @@
-import { pgTable, text, varchar, boolean, integer, timestamp, jsonb, index, uniqueIndex, serial } from "drizzle-orm/pg-core";
+import { pgTable, text, varchar, boolean, integer, timestamp, jsonb, index, uniqueIndex, serial, uuid, primaryKey, check } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod";
@@ -2245,12 +2245,13 @@ export type MerchantActivityLog = typeof merchantActivityLogs.$inferSelect;
 export const customers = pgTable("customers", {
   id: varchar("id", { length: 32 }).primaryKey(),
   personalId: text("personal_id").unique(), // Format: P-A01-00001 (P = Personal, auto-generated)
-  phoneNumber: text("phone_number").notNull().unique(), // E.164 format
+  phoneNumber: text("phone_number").unique(), // E.164 format; email-only accounts have no phone
   phoneCountryCode: text("phone_country_code"), // Country code (e.g., +1, +62)
   displayName: text("display_name"),
   avatarUrl: text("avatar_url"),
   email: text("email"),
   pinCode: text("pin_code"), // 6-digit PIN for login (hashed)
+  authVersion: integer("auth_version").notNull().default(0),
   isPhoneVerified: boolean("is_phone_verified").default(false),
   isProfileCompleted: boolean("is_profile_completed").default(false), // True when name, email, PIN are set
   lastActiveAt: timestamp("last_active_at"),
@@ -2269,6 +2270,46 @@ export const customers = pgTable("customers", {
 export const insertCustomerSchema = createInsertSchema(customers).omit({ id: true, createdAt: true, updatedAt: true });
 export type InsertCustomer = z.infer<typeof insertCustomerSchema>;
 export type Customer = typeof customers.$inferSelect;
+
+
+// Verified recovery identities are separate from historical profile email.
+export const customerEmailIdentities = pgTable("customer_email_identities", {
+  customerId: varchar("customer_id", { length: 32 }).primaryKey().references(() => customers.id),
+  email: text("email").notNull().unique("customer_email_identities_email_key"),
+  verifiedAt: timestamp("verified_at", { withTimezone: true }).notNull().defaultNow(),
+}, (table) => ({
+  normalizedEmail: check("customer_email_identities_email_check", sql`${table.email} = lower(btrim(${table.email}))`),
+}));
+
+export const customerAuthChallenges = pgTable("customer_auth_challenges", {
+  id: uuid("id").primaryKey(),
+  purpose: text("purpose").notNull(),
+  email: text("email").notNull(),
+  customerId: varchar("customer_id", { length: 32 }).references(() => customers.id),
+  authVersion: integer("auth_version"),
+  codeHash: text("code_hash").notNull(),
+  eligible: boolean("eligible").notNull().default(false),
+  attempts: integer("attempts").notNull().default(0),
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+  deliveredAt: timestamp("delivered_at", { withTimezone: true }),
+  consumedAt: timestamp("consumed_at", { withTimezone: true }),
+  grantHash: text("grant_hash"),
+  grantExpiresAt: timestamp("grant_expires_at", { withTimezone: true }),
+  grantUsedAt: timestamp("grant_used_at", { withTimezone: true }),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, (table) => ({
+  allowedPurpose: check("customer_auth_challenges_purpose_check", sql`${table.purpose} IN ('login','signup','pin_reset','link_email')`),
+  emailPurposeCreatedIdx: index("customer_auth_challenges_email_idx").on(table.email, table.purpose, table.createdAt),
+  expiryIdx: index("customer_auth_challenges_expiry_idx").on(table.expiresAt),
+}));
+
+export const customerAuthLimits = pgTable("customer_auth_limits", {
+  keyHash: text("key_hash").notNull(),
+  windowStart: timestamp("window_start", { withTimezone: true }).notNull(),
+  attempts: integer("attempts").notNull(),
+}, (table) => ({
+  pk: primaryKey({ name: "customer_auth_limits_pkey", columns: [table.keyHash, table.windowStart] }),
+}));
 
 // OTP Codes for phone verification
 export const otpCodes = pgTable("otp_codes", {

@@ -361,7 +361,7 @@ export default function TopupPage() {
           <Button
             className="w-full h-12 text-lg"
             onClick={handleCreateOrder}
-            disabled={!selectedNominal || createOrderMutation.isPending}
+            disabled={true}
             data-testid="button-proceed-payment"
           >
             {createOrderMutation.isPending ? (
@@ -371,7 +371,7 @@ export default function TopupPage() {
               </>
             ) : (
               <>
-                Lanjut ke Pembayaran
+                Pembayaran top-up sedang disiapkan
                 {selectedNominal && <span className="ml-2">{formatRupiah(selectedNominal.amount)}</span>}
               </>
             )}

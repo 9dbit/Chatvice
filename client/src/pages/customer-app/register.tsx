@@ -1,3 +1,4 @@
+import { CustomerEmailSecurity } from "@/components/customer-email-security";
 import { useState, useEffect, useRef } from "react";
 import { useLocation } from "wouter";
 import { useQuery, useMutation } from "@tanstack/react-query";
@@ -18,6 +19,7 @@ interface CustomerData {
   displayName: string | null;
   avatarUrl: string | null;
   email: string | null;
+  verifiedEmail: string | null;
   isProfileCompleted: boolean;
 }
 
@@ -37,6 +39,7 @@ export default function CustomerRegisterPage() {
   });
   
   useEffect(() => {
+    if (customer?.verifiedEmail) setEmail(customer.verifiedEmail);
     if (!isLoading && !customer) {
       navigate(chatRoutes.login());
     }
@@ -186,6 +189,8 @@ export default function CustomerRegisterPage() {
             </CardDescription>
           </CardHeader>
           <CardContent>
+            {!customer?.verifiedEmail && <CustomerEmailSecurity />}
+            {customer?.verifiedEmail && (
             <form onSubmit={handleSubmit} className="space-y-4">
               <div className="space-y-2">
                 <Label htmlFor="displayName" className="flex flex-wrap items-center gap-2">
@@ -212,12 +217,12 @@ export default function CustomerRegisterPage() {
                   type="email"
                   placeholder="your@email.com"
                   value={email}
-                  onChange={(e) => setEmail(e.target.value)}
+                  readOnly
                   className="bg-white/5 border-white/10"
                   data-testid="input-email"
                 />
                 <p className="text-xs text-muted-foreground">
-                  Used for order updates and receipts
+                  Verified for sign-in and PIN recovery
                 </p>
               </div>
               
@@ -302,6 +307,7 @@ export default function CustomerRegisterPage() {
                 <ArrowRight className="w-4 h-4 ml-2" />
               </Button>
             </form>
+            )}
           </CardContent>
         </Card>
       </main>

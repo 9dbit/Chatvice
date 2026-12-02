@@ -69,20 +69,21 @@ const frostedGlassStyle = {
   border: "border border-white/20",
 };
 
+// Non-payable examples: the demo must never expose a real payment destination.
 const bankOptions: BankOption[] = [
-  { id: "bca", name: "BCA", accountNumber: "1234567890", accountName: "PT Chatvice Indonesia", color: "#003D79" },
-  { id: "mandiri", name: "Mandiri", accountNumber: "0987654321", accountName: "PT Chatvice Indonesia", color: "#003366" },
-  { id: "bni", name: "BNI", accountNumber: "1122334455", accountName: "PT Chatvice Indonesia", color: "#F15A22" },
-  { id: "bri", name: "BRI", accountNumber: "5544332211", accountName: "PT Chatvice Indonesia", color: "#00529C" },
+  { id: "bca", name: "BCA", accountNumber: "DEMO-ONLY", accountName: "Chatvice Demo", color: "#003D79" },
+  { id: "mandiri", name: "Mandiri", accountNumber: "DEMO-ONLY", accountName: "Chatvice Demo", color: "#003366" },
+  { id: "bni", name: "BNI", accountNumber: "DEMO-ONLY", accountName: "Chatvice Demo", color: "#F15A22" },
+  { id: "bri", name: "BRI", accountNumber: "DEMO-ONLY", accountName: "Chatvice Demo", color: "#00529C" },
 ];
 
 const cryptoCoins: CryptoCoin[] = [
-  { id: "btc", name: "Bitcoin", symbol: "BTC", network: "Bitcoin", address: "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh", icon: SiBitcoin, color: "#F7931A" },
-  { id: "eth", name: "Ethereum", symbol: "ETH", network: "ERC-20", address: "0x742d35Cc6634C0532925a3b844Bc454e4438f44e", icon: SiEthereum, color: "#627EEA" },
-  { id: "usdt", name: "Tether", symbol: "USDT", network: "TRC-20", address: "TN3W4H6rK2ce4vX9YnFQHwKENnHjoxb3m9", icon: SiTether, color: "#26A17B" },
-  { id: "sol", name: "Solana", symbol: "SOL", network: "Solana", address: "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU", icon: SiSolana, color: "#9945FF" },
-  { id: "bnb", name: "BNB", symbol: "BNB", network: "BEP-20", address: "0x742d35Cc6634C0532925a3b844Bc454e4438f44e", icon: SiBinance, color: "#F3BA2F" },
-  { id: "doge", name: "Dogecoin", symbol: "DOGE", network: "Dogecoin", address: "DFundmtrigzA6E25Swr2pRe4Eb79bGP8G1", icon: SiDogecoin, color: "#C2A633" },
+  { id: "btc", name: "Bitcoin", symbol: "BTC", network: "Bitcoin", address: "DEMO-NO-PAYMENTS", icon: SiBitcoin, color: "#F7931A" },
+  { id: "eth", name: "Ethereum", symbol: "ETH", network: "ERC-20", address: "DEMO-NO-PAYMENTS", icon: SiEthereum, color: "#627EEA" },
+  { id: "usdt", name: "Tether", symbol: "USDT", network: "TRC-20", address: "DEMO-NO-PAYMENTS", icon: SiTether, color: "#26A17B" },
+  { id: "sol", name: "Solana", symbol: "SOL", network: "Solana", address: "DEMO-NO-PAYMENTS", icon: SiSolana, color: "#9945FF" },
+  { id: "bnb", name: "BNB", symbol: "BNB", network: "BEP-20", address: "DEMO-NO-PAYMENTS", icon: SiBinance, color: "#F3BA2F" },
+  { id: "doge", name: "Dogecoin", symbol: "DOGE", network: "Dogecoin", address: "DEMO-NO-PAYMENTS", icon: SiDogecoin, color: "#C2A633" },
 ];
 
 interface Message {
@@ -1040,17 +1041,7 @@ export default function DemoWidgetPage() {
                 <p className="text-[10px] text-muted-foreground">Bayar via browser</p>
               </div>
             </div>
-            <a 
-              href="https://pay.12pay.id/pay" 
-              target="_blank" 
-              rel="noopener noreferrer" 
-              className="flex items-center justify-center gap-2 w-full py-2.5 rounded-xl font-medium text-sm text-white"
-              style={{ backgroundColor: PRIMARY_COLOR }}
-              data-testid="link-twelvepay"
-            >
-              <ExternalLink className="w-4 h-4" />
-              Buka Payment Link
-            </a>
+            <button disabled className="w-full py-2.5 rounded-xl text-sm bg-muted text-muted-foreground" data-testid="demo-payment-unavailable">Pembayaran demo — tanpa transaksi</button>
           </div>
         )}
 

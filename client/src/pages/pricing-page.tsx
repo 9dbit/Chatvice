@@ -44,8 +44,10 @@ interface ActivePromotion {
 
 import { formatPriceIdr, planDisplayName, type Currency } from "@/lib/pricing";
 
-const formatPrice = (_priceUsd: number, priceIdr: number, currency: Currency): string =>
-  formatPriceIdr(priceIdr, currency);
+const formatPrice = (priceUsd: number, priceIdr: number, currency: Currency): string =>
+  currency === "USD"
+    ? new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 2, minimumFractionDigits: 0 }).format(priceUsd)
+    : formatPriceIdr(priceIdr, currency);
 
 export default function PricingPage() {
   const [isYearly, setIsYearly] = useState(false);
@@ -88,7 +90,7 @@ export default function PricingPage() {
   const getDiscountedPrice = (price: number, planId: string) => {
     const promo = getPromoForPlan(planId);
     if (!promo) return price;
-    return Math.round(price * (1 - promo.discountPercent / 100));
+    return Math.round(price * (1 - promo.discountPercent / 100) * 100) / 100;
   };
 
   // Format remaining days for promo
@@ -278,11 +280,11 @@ export default function PricingPage() {
     },
     {
       q: "What payment methods do you accept?",
-      a: "We accept 1-Pay (QRIS) for Indonesian users, supporting GoPay, OVO, DANA, ShopeePay, and all e-wallets."
+      a: "Available methods are shown at checkout. PayPal supports USD payments; E2Pay will offer local payment methods once merchant setup is complete. Review the final amount before approving your payment."
     },
     {
       q: "Can I change plans later?",
-      a: "Yes, you can upgrade or downgrade your plan at any time. Changes take effect immediately."
+      a: "You can review available plan changes in Billing. Cancel an active automatic renewal before changing its plan or billing interval. Contact support for a downgrade during an existing paid period."
     },
     {
       q: "What happens if I exceed my message limit?",
@@ -294,7 +296,7 @@ export default function PricingPage() {
     },
     {
       q: "Is there a discount for annual billing?",
-      a: "Yes! Annual billing saves you 20% compared to monthly billing."
+      a: "Annual plans use the discounted monthly rate shown above and are billed for 12 months at once. The total is shown before payment."
     },
   ];
 
@@ -514,7 +516,7 @@ export default function PricingPage() {
                     })();
                     const annualTotal = currency === "IDR" 
                       ? `Rp ${(discountedIdr * 12).toLocaleString("id-ID")}` 
-                      : `$${discountedUsd * 12}`;
+                      : formatPrice(discountedUsd * 12, 0, "USD");
                     return (
                       <p className="text-sm text-muted-foreground mt-2">
                         Ditagih {annualTotal}/tahun • Hemat 25%

@@ -1,3 +1,4 @@
+import { registerCustomerAuthRoutes, customerSessionValid, customerOriginAllowed, customerChatSessionAccess, guardCustomerChatSession, monitorCustomerSocket, allowCustomerSocketMessage, sendCustomerSocketMessage, stopCustomerSocketMonitor } from "./customerAuthRoutes";
 import { registerWelcomeBubbleRoutes } from "./welcomeBubbleRoutes";
 import { welcomeBubblePromoScript } from "./welcomeBubblePromoScript";
 import { registerRetiredBillingRoutes } from "./billingSafety";
@@ -41,8 +42,9 @@ import { capKnowledgeChunks, capSystemPrompt, AI_LIMITS, getFaqCache, setFaqCach
 import { getAvailableSlots, bookSlot, getUpcomingAppointments } from "./appointment-engine";
 import { extractFAQContent, syncKnowledgeFromUrl, fetchWebContent } from "./crawler";
 import { parseFile, fetchGoogleDoc, fetchGoogleSheet } from "./fileParser";
-import { createQRISPayment, createVAPayment, createBankTransferPayment, createPaymentLinkPayment, checkPaymentStatus, isTwelvePayConfigured, convertToIDR, formatIDR } from "./twelvePayClient";
-import { createPaypalOrder, capturePaypalOrder, loadPaypalDefault } from "./paypal";
+import { createQRISPayment, createVAPayment, createBankTransferPayment, createPaymentLinkPayment, isTwelvePayConfigured, convertToIDR, formatIDR } from "./twelvePayClient";
+import { registerPaymentRoutes, paymentAvailability } from "./payments/routes";
+import { applyLegacyCoinTransition, pollLegacyCoinOrder, pollLegacyMerchantPayment, expireLegacyMerchantPayment, clearClosedLegacyPendingPayment } from "./payments/legacy";
 import { sendVerificationEmail, sendPasswordResetEmail, getUncachableResendClient, sendMerchantAuthNotification, sendEmailChangeOtp, sendQuota80Email, sendQuota100Email, sendSubscriptionExpiringEmail, sendAdminCryptoProofEmail } from "./resendClient";
 import { subscriptionPlans, type SubscriptionPlanId, type Merchant, type GatewayStats, cryptoPaymentConfirmations, bankTransferConfirmations, customPlanRequests, type InsertCustomPlanRequest } from "@shared/schema";
 import { staticBlogMetaMap } from "@shared/static-blog-meta";
@@ -715,7 +717,7 @@ export function broadcastToSessionExternal(sessionId: string, data: any) {
     const message = JSON.stringify(data);
     sessionClients.forEach((client) => {
       if (client.readyState === WebSocket.OPEN) {
-        client.send(message);
+        void sendCustomerSocketMessage(client, message);
       }
     });
   }
@@ -727,7 +729,7 @@ export function broadcastToMerchant(merchantId: string, data: any) {
     const message = JSON.stringify(data);
     channelClients.forEach((client) => {
       if (client.readyState === WebSocket.OPEN) {
-        client.send(message);
+        void sendCustomerSocketMessage(client, message);
       }
     });
   }
@@ -2509,8 +2511,10 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   
   const sessionMiddleware = session(sessionConfig);
   app.use(sessionMiddleware);
+  registerCustomerAuthRoutes(app, pool);
 
   const wss = new WebSocketServer({ noServer: true });
+  httpServer.on("close", stopCustomerSocketMonitor);
   const clients = wsClients;
 
   // Handle the HTTP upgrade ourselves so we can run the session middleware
@@ -2524,10 +2528,22 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         return;
       }
       // Run express-session to populate (request as any).session from cookies
-      sessionMiddleware(request as any, {} as any, () => {
-        wss.handleUpgrade(request, socket as any, head, (ws) => {
-          wss.emit("connection", ws, request);
-        });
+      sessionMiddleware(request as any, {} as any, async (sessionError?: unknown) => {
+        try {
+          if (sessionError) { socket.destroy(); return; }
+          const sess = (request as any).session;
+          if (!await customerSessionValid(pool, sess) ||
+              (sess?.userType === "customer" && !customerOriginAllowed(request.headers.origin))) {
+            socket.destroy(); return;
+          }
+          const conversationId = url.searchParams.get("session");
+          if (conversationId && !(await customerChatSessionAccess(pool, conversationId, sess)).allowed) {
+            socket.destroy(); return;
+          }
+          wss.handleUpgrade(request, socket as any, head, (ws) => {
+            wss.emit("connection", ws, request);
+          });
+        } catch { socket.destroy(); }
       });
     } catch (err) {
       try { socket.destroy(); } catch {}
@@ -2535,6 +2551,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   });
 
   wss.on("connection", (ws, req) => {
+    monitorCustomerSocket(pool, (req as any).session, ws);
     const url = new URL(req.url || "", `http://${req.headers.host}`);
     const sessionId = url.searchParams.get("session");
     const merchantChannelId = url.searchParams.get("merchant");
@@ -2584,8 +2601,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       }
       
       // Handle incoming messages (typing indicators, etc.)
-      ws.on("message", (data) => {
+      ws.on("message", async (data) => {
         try {
+          if (!await allowCustomerSocketMessage(ws)) return;
           const message = JSON.parse(data.toString());
           if (message.type === "typing") {
             // Broadcast typing status to other clients in the session
@@ -2626,7 +2644,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const messages = await storage.getMessages(sessionId);
       if (!hasReplayableProactiveGreeting(session, messages) || ws.readyState !== WebSocket.OPEN) return;
 
-      ws.send(JSON.stringify({
+      await sendCustomerSocketMessage(ws, JSON.stringify({
         type: "proactive_chat",
         sessionId,
         supervisorName: "AI Agent",
@@ -2644,7 +2662,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const message = JSON.stringify(data);
       sessionClients.forEach((client) => {
         if (client.readyState === WebSocket.OPEN) {
-          client.send(message);
+          void sendCustomerSocketMessage(client, message);
         }
       });
     }
@@ -2657,7 +2675,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const message = JSON.stringify(data);
       sessionClients.forEach((client) => {
         if (client !== excludeClient && client.readyState === WebSocket.OPEN) {
-          client.send(message);
+          void sendCustomerSocketMessage(client, message);
         }
       });
     }
@@ -8626,6 +8644,10 @@ Sitemap: ${sitemapBaseUrl}/sitemap-index.xml`;
     try {
       const file = req.file;
       const { merchantId, sessionId, type, fromSupervisor, locationData: locationDataStr } = req.body;
+      if (typeof sessionId === "string" && !await guardCustomerChatSession(pool, req, res, sessionId)) {
+        if (file) await fs.promises.unlink(file.path).catch(() => {});
+        return;
+      }
 
       if (!file) {
         return res.status(400).json({ error: "No file uploaded" });
@@ -8782,7 +8804,9 @@ Sitemap: ${sitemapBaseUrl}/sitemap-index.xml`;
 
   app.get("/api/sessions/:merchantId", requireAuth, async (req, res) => {
     try {
-      if (req.session.userType === "merchant" && req.session.merchantId !== req.params.merchantId) {
+      const tenantRole = req.session.userType === "merchant" || req.session.userType === "supervisor";
+      const adminRole = req.session.userType === "admin" && req.session.isAdmin === true;
+      if ((!tenantRole && !adminRole) || (tenantRole && req.session.merchantId !== req.params.merchantId)) {
         return res.status(403).json({ error: "Forbidden" });
       }
       
@@ -10887,46 +10911,22 @@ Rules:
       const shouldRefresh = req.query.refresh === 'true';
       
       if (merchant.pendingTransactionId) {
-        // Try to get plan name from local transaction record
-        let transactionPlanName = '';
-        try {
-          const localTx = await storage.getPaymentTransactionByExternalId(merchant.pendingTransactionId);
-          if (localTx?.planName) {
-            transactionPlanName = localTx.planName;
+        let localTransaction = await storage.getPaymentTransactionByExternalId(merchant.pendingTransactionId);
+        if (localTransaction?.merchantId === merchant.id) {
+          if (shouldRefresh) {
+            const result = await pollLegacyMerchantPayment(merchant.pendingTransactionId, merchant.id);
+            localTransaction = result.transaction;
           }
-        } catch (err) {
-          console.error("Error fetching local transaction:", err);
-        }
-        
-        if (shouldRefresh) {
-          try {
-            const statusResult = await checkPaymentStatus(merchant.pendingTransactionId);
-            if (statusResult.success && statusResult.data) {
-              const pd = statusResult.data;
-              pendingTransaction = {
-                transactionId: merchant.pendingTransactionId,
-                status: pd.status || 'PENDING',
-                amount: pd.amount || 0,
-                amountFormatted: `Rp ${(pd.amount || 0).toLocaleString('id-ID')}`,
-                expiryTime: pd.expiryTime,
-                paymentMethod: pd.paymentMethod || 'qris',
-                orderId: pd.orderId,
-                planName: transactionPlanName,
-              };
-            }
-          } catch (err) {
-            console.error("Error checking pending transaction:", err);
-            pendingTransaction = {
-              transactionId: merchant.pendingTransactionId,
-              status: 'PENDING',
-              planName: transactionPlanName,
-            };
-          }
-        } else {
           pendingTransaction = {
             transactionId: merchant.pendingTransactionId,
-            status: 'PENDING',
-            planName: transactionPlanName,
+            status: (localTransaction.status || 'pending').toUpperCase(),
+            reconciliationPending: localTransaction.status === 'paid_review',
+            amount: localTransaction.amount,
+            amountFormatted: `Rp ${localTransaction.amount.toLocaleString('id-ID')}`,
+            expiryTime: localTransaction.expiresAt?.toISOString(),
+            paymentMethod: localTransaction.paymentMethod || 'qris',
+            orderId: localTransaction.externalId,
+            planName: localTransaction.planName,
           };
         }
       }
@@ -11029,62 +11029,25 @@ Rules:
         return res.json({ hasPendingPayment: false });
       }
       
-      // Get local transaction data with all payment details
-      const localTransaction = await storage.getPaymentTransactionByExternalId(merchant.pendingTransactionId);
-      
-      if (!localTransaction) {
-        // Clear stale pending transaction
-        await storage.updateMerchantSubscription(merchant.id, {
-          pendingTransactionId: null,
-        });
+      let localTransaction = await storage.getPaymentTransactionByExternalId(merchant.pendingTransactionId);
+      if (!localTransaction || localTransaction.merchantId !== merchant.id) {
+        await clearClosedLegacyPendingPayment(merchant.id, merchant.pendingTransactionId);
         return res.json({ hasPendingPayment: false });
       }
-      
-      // --- Real-time gateway sync (Task #349) ---
-      // Actively fetch the authoritative status from the 12Pay gateway on every
-      // poll so that failed/expired/cancelled payments are cleared immediately
-      // without waiting for a webhook or the next DB-expiry check.
-      // The call is attempted unconditionally so that DB-configured gateways
-      // (where env vars are absent) are covered; errors are caught and are
-      // non-fatal so payment instructions remain visible when the gateway is
-      // temporarily unreachable.
-      try {
-        const gatewayResult = await checkPaymentStatus(merchant.pendingTransactionId);
-        if (gatewayResult.success && gatewayResult.data) {
-          const gwStatus = gatewayResult.data.status.toUpperCase();
-          const GATEWAY_TERMINAL = ['FAILED', 'EXPIRED', 'CANCELLED'];
-          if (GATEWAY_TERMINAL.includes(gwStatus)) {
-            const dbStatus = gwStatus.toLowerCase() as 'failed' | 'expired' | 'cancelled';
-            await storage.updatePaymentTransaction(localTransaction.id, { status: dbStatus });
-            await storage.updateMerchantSubscription(merchant.id, {
-              pendingTransactionId: null,
-            });
-            console.log(
-              `[pending-payment] Cleared pending txn ${localTransaction.id} — gateway reported '${gwStatus}'`
-            );
-            return res.json({ hasPendingPayment: false, reason: dbStatus });
-          }
-        }
-      } catch (gatewayErr: any) {
-        // Non-fatal — fall through to local checks so the UI keeps showing
-        // payment instructions even when the gateway is temporarily unreachable.
-        console.warn('[pending-payment] Gateway status check failed, using local state:', gatewayErr.message);
-      }
 
-      // Auto-expire rows whose gateway already rejected the payment, regardless
-      // of whether the DB expiresAt timestamp has been reached yet.  This
-      // covers user cancellations on the gateway side and pre-#340 rows that
-      // stored an expiresAt 7 hours too far ahead.
-      const TERMINAL_STATUSES = ['failed', 'expired', 'cancelled'];
-      const localStatus = String(localTransaction.status || '').toLowerCase();
-      if (TERMINAL_STATUSES.includes(localStatus)) {
-        await storage.updateMerchantSubscription(merchant.id, {
-          pendingTransactionId: null,
+      // The shared poll verifies ownership, historical credentials, reference
+      // and amount, then returns persisted state after any concurrent callback.
+      const result = await pollLegacyMerchantPayment(merchant.pendingTransactionId, merchant.id);
+      localTransaction = result.transaction;
+      const localStatus = String(localTransaction.status || 'pending').toLowerCase();
+      if (localStatus !== 'pending') {
+        await clearClosedLegacyPendingPayment(merchant.id, merchant.pendingTransactionId);
+        return res.json({
+          hasPendingPayment: false,
+          transactionId: merchant.pendingTransactionId,
+          reason: localStatus,
+          reconciliationPending: localStatus === 'paid_review',
         });
-        console.log(
-          `[pending-payment] Cleared pending txn ${localTransaction.id} — local status is '${localTransaction.status}'`
-        );
-        return res.json({ hasPendingPayment: false, reason: localStatus as 'failed' | 'expired' | 'cancelled' });
       }
 
       // Legacy-row correction: before Task #340 the 12Pay WIB expiry string was
@@ -11115,14 +11078,18 @@ Rules:
         }
       }
 
-      // Check if expired
-      if (effectiveExpiresAt && effectiveExpiresAt < new Date()) {
-        // Clear expired pending transaction
-        await storage.updateMerchantSubscription(merchant.id, {
-          pendingTransactionId: null,
+      // Expiry is conditional on still being pending. A verified callback
+      // arriving during this request must retain its paid/review state.
+      if (effectiveExpiresAt && effectiveExpiresAt < new Date() && (!localTransaction.currency || localTransaction.currency === 'IDR')) {
+        localTransaction = await expireLegacyMerchantPayment(merchant.pendingTransactionId, merchant.id);
+        await clearClosedLegacyPendingPayment(merchant.id, merchant.pendingTransactionId);
+        const status = localTransaction.status || 'pending';
+        if (status !== 'pending') return res.json({
+          hasPendingPayment: false,
+          transactionId: merchant.pendingTransactionId,
+          reason: status,
+          reconciliationPending: status === 'paid_review',
         });
-        await storage.updatePaymentTransaction(localTransaction.id, { status: 'expired' });
-        return res.json({ hasPendingPayment: false, reason: 'expired' });
       }
       
       // Extract payment details from gatewayResponse
@@ -11257,103 +11224,16 @@ Rules:
     }
   });
 
-  // Returns available payment methods for the default gateway (read from config after Test Connection)
-  app.get("/api/billing/gateway-status", requireMerchant, async (req, res) => {
-    try {
-      const defaultGateway = await storage.getDefaultPaymentGateway().catch(() => null);
-      if (!defaultGateway) {
-        return res.json({ configured: false, availableMethods: null, methodStatus: null });
-      }
-      const cfg = (defaultGateway.config as Record<string, any>) || {};
-      res.json({
-        configured: true,
-        availableMethods: cfg.availableMethods || null,
-        methodStatus: cfg.methodStatus || null,
-      });
-    } catch (error: any) {
-      res.json({ configured: false, availableMethods: null, methodStatus: null });
-    }
+  // Provider readiness is independent: an unconfigured E2Pay cannot disable PayPal.
+  app.get("/api/billing/gateway-status", requireMerchant, async (_req, res) => {
+    const info = await paymentAvailability();
+    res.json({ configured: info.paypal.ready || info.e2pay.ready,
+      availableMethods: [info.paypal.ready ? 'PAYPAL' : null, info.e2pay.ready ? 'E2PAY' : null].filter(Boolean),
+      methodStatus: { QRIS: 'RETIRED', VA: 'RETIRED', BANK: 'RETIRED' }, ...info });
   });
 
-  app.post("/api/billing/checkout", requireMerchant, async (req, res) => {
-    try {
-      const { planId, billingInterval } = req.body;
-      const merchant = await storage.getMerchant(req.session.merchantId!);
-      if (!merchant) {
-        return res.status(404).json({ error: "Merchant not found" });
-      }
-      
-      // Use effective plan with custom pricing from database
-      const plan = await getEffectiveSubscriptionPlan(planId);
-      if (!plan) {
-        return res.status(400).json({ error: "Invalid plan" });
-      }
-
-      if (!isTwelvePayConfigured()) {
-        return res.status(503).json({ error: "Payment gateway not configured" });
-      }
-      
-      const priceUSD = billingInterval === 'annual' ? plan.annualPrice * 12 : plan.monthlyPrice;
-      const priceIDR = convertToIDR(priceUSD);
-      
-      const timestamp = Date.now();
-      const orderId = `SUB_${merchant.id}_${planId}_${billingInterval}_${timestamp}`;
-      const numericOrderId = String(timestamp).slice(-4) + String(Math.floor(Math.random() * 10000)).padStart(4, '0');
-      
-      // Use public URL for callback - prioritize forwarded headers, fallback to production
-      const forwardedHost = req.get('x-forwarded-host') || req.get('host');
-      const isLocalhost = !forwardedHost || forwardedHost.includes('localhost');
-      const callbackUrl = isLocalhost 
-        ? 'https://chatvice.app/api/payment/webhook'
-        : `https://${forwardedHost}/api/payment/webhook`;
-      
-      const qrisResult = await createQRISPayment({
-        merchantId: merchant.id,
-        orderId: numericOrderId, // Use short numeric ID — 12Pay limits identifier_id length
-        amount: priceIDR,
-        customerName: merchant.companyName,
-        customerEmail: merchant.email,
-        description: `Chatvice ${plan.name} - ${billingInterval === 'annual' ? 'Annual' : 'Monthly'} Subscription`,
-        expiryMinutes: 5, // QRIS: 5 minutes
-        callbackUrl,
-        metadata: {
-          merchantId: merchant.id,
-          planId,
-          billingInterval,
-          type: 'subscription',
-        },
-      });
-      
-      if (!qrisResult.success || !qrisResult.data) {
-        console.error("QRIS creation failed:", qrisResult.error);
-        let qrisErrMsg = qrisResult.error || "Failed to create payment";
-        if (qrisErrMsg.includes("not registered on your merchant")) {
-          qrisErrMsg = "QRIS is not yet activated for this payment account. Please log in to the 12Pay merchant dashboard and activate QRIS, or choose a different payment method.";
-        }
-        return res.status(400).json({ error: qrisErrMsg });
-      }
-      
-      await storage.updateMerchantSubscription(merchant.id, {
-        pendingTransactionId: qrisResult.data.transactionId,
-      });
-      
-      res.json({
-        paymentMethod: 'qris',
-        transactionId: qrisResult.data.transactionId,
-        orderId: qrisResult.data.orderId,
-        qrisString: qrisResult.data.qrisString,
-        qrisImageUrl: qrisResult.data.qrisImageUrl,
-        amount: priceIDR,
-        amountFormatted: formatIDR(priceIDR),
-        amountUSD: priceUSD,
-        expiryTime: qrisResult.data.expiryTime,
-        planName: plan.name,
-        billingInterval,
-      });
-    } catch (error: any) {
-      console.error("Checkout error:", error);
-      res.status(500).json({ error: error.message || "Failed to create checkout session" });
-    }
+  app.post("/api/billing/checkout", requireMerchant, async (_req, res) => {
+    return res.status(410).json({ error: "12Pay checkout is retired. Select PayPal or E2Pay.", code: "LEGACY_PROVIDER_RETIRED" });
   });
 
   // Exchange rate endpoint - fetches from external source
@@ -11429,6 +11309,7 @@ Rules:
 
   // Checkout with payment method selection
   app.post("/api/billing/checkout-v2", requireMerchant, async (req, res) => {
+    if (["12pay","qris","va","virtual_account","bank_transfer","payment_link","ewallet","credit_card"].includes(req.body?.paymentMethod)) return res.status(410).json({ error: "12Pay checkout is retired. Select PayPal or E2Pay.", code: "LEGACY_PROVIDER_RETIRED" });
     try {
       const { planId, billingInterval, paymentMethod, bankCode, promoCode, invoiceId, addonType } = req.body;
       const merchant = await storage.getMerchant(req.session.merchantId!);
@@ -11535,12 +11416,7 @@ Rules:
             });
 
           case 'bank_transfer': {
-            const TRANSFER_BANKS_LOCAL = [
-              { code: 'BNI', name: 'Bank Negara Indonesia (BNI)', accountNumber: '1234567890', accountName: 'PT Chatvice Indonesia' },
-              { code: 'BRI', name: 'Bank Rakyat Indonesia (BRI)', accountNumber: '0987654321', accountName: 'PT Chatvice Indonesia' },
-              { code: 'MANDIRI', name: 'Bank Mandiri', accountNumber: '1122334455', accountName: 'PT Chatvice Indonesia' },
-              { code: 'BCA', name: 'Bank Central Asia (BCA)', accountNumber: '5566778899', accountName: 'PT Chatvice Indonesia' },
-            ];
+            const TRANSFER_BANKS_LOCAL: Array<{ code: string; name: string; accountNumber: string; accountName: string }> = [];
             const bankInfo = TRANSFER_BANKS_LOCAL.find(b => b.code === bankCode);
             if (!bankInfo) return res.status(400).json({ error: "Bank tidak valid" });
             const uniqueCode = Math.floor(Math.random() * 900) + 100;
@@ -12123,624 +11999,7 @@ Rules:
     }
   });
 
-  // PayPal payment routes - secured with merchant authentication
-  app.get("/api/paypal/setup", requireMerchant, async (req, res) => {
-    await loadPaypalDefault(req, res);
-  });
-
-  app.post("/api/paypal/order", requireMerchant, async (req, res) => {
-    try {
-      const { amount, currency, intent, planId, billingInterval } = req.body;
-      const merchant = await storage.getMerchant(req.session.merchantId!);
-      
-      if (!merchant) {
-        return res.status(404).json({ error: "Merchant not found" });
-      }
-      
-      // Tag the order with an explicit paymentContext to avoid inferring it from
-      // planId truthiness at capture time. Marketplace PayPal orders are created
-      // by PayPalButton without a planId prop — JSON.stringify omits undefined,
-      // so req.body.planId === undefined. Subscription checkout always sends a
-      // non-undefined planId (even if it falls back to the empty string "").
-      // This distinction is reliable and does not require modifying PayPalButton.
-      const isMarketplaceOrder = req.body.planId === undefined && !!req.session.pendingMarketplacePayPal;
-      if (!isMarketplaceOrder) {
-        // Non-marketplace — clear any stale marketplace intent to prevent it from
-        // influencing the upcoming capture.
-        delete req.session.pendingMarketplacePayPal;
-      }
-      req.session.pendingPaypalOrder = {
-        amount,
-        currency,
-        planId,
-        billingInterval,
-        merchantId: merchant.id,
-        createdAt: new Date().toISOString(),
-        paymentContext: isMarketplaceOrder ? "marketplace" : "subscription",
-        intentNonce: isMarketplaceOrder ? req.session.pendingMarketplacePayPal?.intentNonce : undefined,
-      };
-      
-      await createPaypalOrder(req, res);
-    } catch (error: any) {
-      console.error("PayPal order creation error:", error);
-      res.status(500).json({ error: error.message || "Failed to create PayPal order" });
-    }
-  });
-
-  // In-process cache: maps "{planId}_{amountUsd}" → PayPal billing plan ID.
-  // Reusing the same plan avoids creating a new product+plan on every request
-  // and prevents PayPal catalog sprawl.
-  const paypalPlanIdCache = new Map<string, string>();
-
-  // PayPal Recurring Subscription endpoints
-  app.post("/api/paypal/subscription", requireMerchant, async (req, res) => {
-    try {
-      const merchant = await storage.getMerchant(req.session.merchantId!);
-      if (!merchant) return res.status(404).json({ error: "Merchant not found" });
-
-      const { createPaypalProduct, createPaypalBillingPlan, createPaypalSubscription } = await import('./paypal');
-      const { getEffectiveSubscriptionPlan: getPlan } = await import('./subscriptionPlanUtils');
-
-      // PayPal auto-renewal is monthly-only — annual plans must not create recurring subscriptions
-      if (merchant.billingInterval === 'annual') {
-        return res.status(400).json({ error: "PayPal auto-renewal is only available for monthly plans" });
-      }
-
-      const planId = merchant.subscriptionPlanId || 'starter';
-      const plan = await getPlan(planId);
-      if (!plan) return res.status(400).json({ error: "No active plan found" });
-
-      const amountUsd = plan.monthlyPrice
-        ? (plan.monthlyPrice / 100).toFixed(2)
-        : '9.00';
-
-      const planName = `Chatvice ${plan.name} Monthly`;
-      const cacheKey = `${planId}_${amountUsd}`;
-      const dbSettingKey = `paypal_plan_id_${cacheKey}`;
-
-      // Reuse cached PayPal plan ID — check in-process cache first, then DB-persisted
-      // setting, and only create a new product+plan if neither is available.
-      let paypalPlanId = paypalPlanIdCache.get(cacheKey)
-        ?? await storage.getPlatformSetting(dbSettingKey);
-      if (!paypalPlanId) {
-        const product = await createPaypalProduct(
-          planName,
-          `Chatvice ${plan.name} subscription — monthly auto-renewal`,
-        );
-        const paypalPlan = await createPaypalBillingPlan(product.id, planName, amountUsd);
-        paypalPlanId = paypalPlan.id;
-        // Persist to DB so restarts don't recreate the product+plan
-        await storage.setPlatformSetting(dbSettingKey, paypalPlanId);
-      }
-      // Always keep the in-process cache warm
-      paypalPlanIdCache.set(cacheKey, paypalPlanId);
-
-      const baseUrl = getConfiguredAppUrl() || (process.env.REPLIT_DEPLOYMENT_ID
-        ? 'https://chatvice.app'
-        : process.env.REPLIT_DEV_DOMAIN
-          ? `https://${process.env.REPLIT_DEV_DOMAIN}`
-          : 'http://localhost:5000');
-
-      const subscription = await createPaypalSubscription(
-        paypalPlanId,
-        merchant.email,
-        merchant.companyName || merchant.email.split('@')[0],
-        `${baseUrl}/dashboard/billing?paypal_sub=success`,
-        `${baseUrl}/dashboard/billing?paypal_sub=canceled`,
-      );
-
-      const approveLink = subscription.links?.find(l => l.rel === 'approve')?.href;
-      if (!approveLink) return res.status(500).json({ error: "PayPal did not return an approval URL" });
-
-      // Store the subscription ID on the merchant record
-      await storage.updateMerchantSubscription(merchant.id, {
-        paypalSubscriptionId: subscription.id,
-      });
-
-      res.json({ approveUrl: approveLink, subscriptionId: subscription.id });
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      console.error("PayPal subscription creation error:", err);
-      res.status(500).json({ error: msg || "Failed to create PayPal subscription" });
-    }
-  });
-
-  app.post("/api/paypal/subscription/cancel", requireMerchant, async (req, res) => {
-    try {
-      const merchant = await storage.getMerchant(req.session.merchantId!);
-      if (!merchant) return res.status(404).json({ error: "Merchant not found" });
-      if (!merchant.paypalSubscriptionId) return res.status(400).json({ error: "No active PayPal subscription" });
-
-      const { cancelPaypalSubscription } = await import('./paypal');
-      await cancelPaypalSubscription(merchant.paypalSubscriptionId, "Merchant requested cancellation");
-
-      await storage.updateMerchantSubscription(merchant.id, {
-        paypalSubscriptionId: null,
-        paymentProvider: null,
-      });
-
-      res.json({ success: true, message: "PayPal auto-renewal cancelled" });
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      console.error("PayPal subscription cancel error:", err);
-      res.status(500).json({ error: msg || "Failed to cancel PayPal subscription" });
-    }
-  });
-
-  // In-process cache for PayPal subscription status (5-minute TTL)
-  const paypalStatusCache = new Map<string, { data: object; expiresAt: number }>();
-
-  app.get("/api/paypal/subscription/status", requireMerchant, async (req, res) => {
-    try {
-      const merchant = await storage.getMerchant(req.session.merchantId!);
-      if (!merchant) return res.status(404).json({ error: "Merchant not found" });
-      if (!merchant.paypalSubscriptionId) return res.status(404).json({ error: "No active PayPal subscription" });
-
-      const cacheKey = merchant.paypalSubscriptionId;
-      const now = Date.now();
-      const cached = paypalStatusCache.get(cacheKey);
-      if (cached && cached.expiresAt > now) {
-        return res.json(cached.data);
-      }
-
-      const { getPaypalSubscription } = await import('./paypal');
-      const subscription = await getPaypalSubscription(merchant.paypalSubscriptionId);
-
-      const failedCount = subscription.billing_info?.failed_payments_count ?? 0;
-      const hasLastPayment = !!(subscription.billing_info?.last_payment?.amount?.value);
-      // Derive a human-readable last payment outcome from subscription state + failed-payments count
-      let lastPaymentStatus: 'succeeded' | 'failed' | 'pending';
-      if (failedCount > 0 || subscription.status === 'SUSPENDED') {
-        lastPaymentStatus = 'failed';
-      } else if (hasLastPayment) {
-        lastPaymentStatus = 'succeeded';
-      } else {
-        lastPaymentStatus = 'pending';
-      }
-
-      const result = {
-        status: subscription.status,
-        nextBillingTime: subscription.billing_info?.next_billing_time ?? null,
-        lastPaymentAmount: subscription.billing_info?.last_payment?.amount?.value ?? null,
-        lastPaymentStatus,
-        subscriptionId: subscription.id,
-      };
-
-      paypalStatusCache.set(cacheKey, { data: result, expiresAt: now + 5 * 60 * 1000 });
-      res.json(result);
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      console.error("PayPal subscription status error:", err);
-      res.status(500).json({ error: msg || "Failed to fetch PayPal subscription status" });
-    }
-  });
-
-  // PayPal Subscription Webhook - handles recurring payment events
-  app.post("/api/paypal/webhook", async (req, res) => {
-    try {
-      const event = req.body;
-      const eventType = event?.event_type;
-
-      // Verify PayPal webhook signature
-      // In production this is mandatory; in development it is skipped with a warning when unconfigured
-      const webhookId = process.env.PAYPAL_WEBHOOK_ID;
-      const isProduction = process.env.NODE_ENV === 'production';
-      if (webhookId) {
-        try {
-          const { verifyPaypalWebhookSignature } = await import('./paypal');
-          const isValid = await verifyPaypalWebhookSignature(
-            req.headers as Record<string, string | string[] | undefined>,
-            event,
-            webhookId
-          );
-          if (!isValid) {
-            console.warn('[PayPal Webhook] Signature verification failed — rejecting event');
-            return res.status(401).json({ error: "Webhook signature verification failed" });
-          }
-        } catch (sigErr) {
-          console.error('[PayPal Webhook] Signature verification error:', sigErr);
-          return res.status(401).json({ error: "Could not verify webhook signature" });
-        }
-      } else if (isProduction) {
-        // In production, PAYPAL_WEBHOOK_ID must be configured — never process unsigned events
-        console.error('[PayPal Webhook] PAYPAL_WEBHOOK_ID not set in production — rejecting event');
-        return res.status(401).json({ error: "Webhook authentication not configured" });
-      } else {
-        console.warn('[PayPal Webhook] PAYPAL_WEBHOOK_ID not set — skipping signature verification (development only)');
-      }
-
-      console.log(`[PayPal Webhook] Received event: ${eventType}`);
-
-      if (eventType === 'BILLING.SUBSCRIPTION.ACTIVATED') {
-        const subscriptionId = event?.resource?.id;
-        if (!subscriptionId) return res.status(400).json({ error: "Missing subscription ID" });
-
-        const allMerchants = await storage.getAllMerchants();
-        // First try to find by pre-stored ID (normal flow), then fall back to searching by email/plan if needed
-        const merchant = allMerchants.find(m => m.paypalSubscriptionId === subscriptionId);
-        if (!merchant) {
-          console.log(`[PayPal Webhook] No merchant found for subscription ${subscriptionId}`);
-          return res.status(200).json({ received: true });
-        }
-
-        // Write subscriptionId from webhook to reconcile any state drift
-        await storage.updateMerchantSubscription(merchant.id, {
-          paymentProvider: 'paypal',
-          subscriptionStatus: 'active',
-          paypalSubscriptionId: subscriptionId,
-        });
-
-        console.log(`[PayPal Webhook] Subscription activated for merchant ${merchant.id}`);
-      }
-
-      // Helper: perform subscription renewal side-effects idempotently.
-      // cycleKey is a per-billing-cycle idempotency key shared between
-      // PAYMENT.SALE.COMPLETED and BILLING.SUBSCRIPTION.RENEWED so whichever
-      // arrives first processes the renewal; the other is a no-op.
-      const processPaypalRenewal = async (
-        subscriptionId: string,
-        cycleKey: string,
-        amountUsd: number
-      ): Promise<void> => {
-        // Idempotency: skip if we already processed this billing cycle
-        const existing = await storage.getPaymentTransactionByExternalId(cycleKey);
-        if (existing) {
-          console.log(`[PayPal Webhook] Cycle ${cycleKey} already processed (tx ${existing.id}), skipping`);
-          return;
-        }
-
-        // If the triggering event did not carry an amount (common with BILLING.SUBSCRIPTION.RENEWED),
-        // enrich it from the subscription's last payment record via the PayPal API.
-        let resolvedAmountUsd = amountUsd;
-        if (resolvedAmountUsd === 0) {
-          try {
-            const { getPaypalSubscription: fetchSub } = await import('./paypal');
-            const sub = await fetchSub(subscriptionId);
-            const lastPaymentValue = sub.billing_info?.last_payment?.amount?.value;
-            if (lastPaymentValue) resolvedAmountUsd = parseFloat(lastPaymentValue);
-          } catch {
-            // Non-fatal — proceed with zero amount if enrichment fails
-          }
-        }
-
-        const allMerchants = await storage.getAllMerchants();
-        const merchant = allMerchants.find(m => m.paypalSubscriptionId === subscriptionId);
-        if (!merchant) {
-          console.log(`[PayPal Webhook] No merchant for subscription ${subscriptionId}, skipping`);
-          return;
-        }
-
-        // Extend subscription 30 days from current period end or now
-        const base = merchant.currentPeriodEnd && new Date(merchant.currentPeriodEnd) > new Date()
-          ? new Date(merchant.currentPeriodEnd)
-          : new Date();
-        const newPeriodEnd = new Date(base.getTime() + 30 * 24 * 60 * 60 * 1000);
-
-        await storage.updateMerchantSubscription(merchant.id, {
-          subscriptionStatus: 'active',
-          currentPeriodEnd: newPeriodEnd,
-          expiryReminder7dSentAt: null,
-          expiryReminder3dSentAt: null,
-        });
-
-        const savedRate = await storage.getPlatformSetting("exchange_rate");
-        const exchangeRate = savedRate ? parseInt(savedRate) : 17500;
-        const amountIDR = Math.round(resolvedAmountUsd * exchangeRate);
-
-        const planName = merchant.subscriptionPlanId === 'custom' ? 'Custom Plan'
-          : merchant.subscriptionPlanId?.replace('_', ' ').replace(/\b\w/g, (c: string) => c.toUpperCase()) || 'Plan';
-
-        const invoiceNum = `PP-${Date.now()}`;
-        await storage.createPaymentTransaction({
-          merchantId: merchant.id,
-          amount: amountIDR || 0,
-          status: 'completed',
-          gatewayName: 'PayPal',
-          externalId: cycleKey,
-          paymentMethod: 'paypal_subscription',
-          planId: merchant.subscriptionPlanId || 'unknown',
-          planName,
-          subscriptionMonths: 1,
-          merchantEmail: merchant.email,
-          merchantCompanyName: merchant.companyName || merchant.email.split('@')[0],
-          currency: 'USD',
-          paidAt: new Date(),
-          invoiceNumber: invoiceNum,
-        });
-
-        const { sendPaymentReceiptEmail } = await import('./resendClient');
-        sendPaymentReceiptEmail({
-          merchantEmail: merchant.email,
-          merchantName: merchant.companyName || merchant.email.split('@')[0],
-          planName,
-          subscriptionMonths: 1,
-          amount: amountIDR || 0,
-          paymentMethod: 'PayPal Auto-Renewal',
-          paidAt: new Date(),
-          expiresAt: newPeriodEnd,
-          invoiceNumber: invoiceNum,
-        }).catch(err => console.error('[PayPal Webhook] Receipt email error:', err));
-
-        console.log(`[PayPal Webhook] Renewed subscription ${subscriptionId} via ${cycleKey}, new period end: ${newPeriodEnd.toISOString()}`);
-      };
-
-      // PAYMENT.SALE.COMPLETED fires when a subscription payment is collected.
-      // We process it with a per-billing-cycle idempotency key so that if
-      // BILLING.SUBSCRIPTION.RENEWED also fires for the same cycle, the second
-      // event is a no-op (both keys resolve to the same cycleKey).
-      if (eventType === 'PAYMENT.SALE.COMPLETED') {
-        const billingAgreementId = event?.resource?.billing_agreement_id;
-        if (billingAgreementId) {
-          const createTime: string = event?.resource?.create_time || new Date().toISOString();
-          const yyyyMM = createTime.slice(0, 7).replace('-', '_'); // "2025_04"
-          const cycleKey = `paypal_cycle_${billingAgreementId}_${yyyyMM}`;
-          const amountUsd = parseFloat(event?.resource?.amount?.total || '0');
-          await processPaypalRenewal(billingAgreementId, cycleKey, amountUsd);
-        }
-        return res.status(200).json({ received: true });
-      }
-
-      if (eventType === 'BILLING.SUBSCRIPTION.RENEWED') {
-        const subscriptionId = event?.resource?.id;
-        if (!subscriptionId) return res.status(200).json({ received: true });
-
-        // Shared cycle key: same format as PAYMENT.SALE.COMPLETED uses so only
-        // one of the two events performs the renewal — whichever arrives first wins.
-        const eventTime: string = event?.create_time || new Date().toISOString();
-        const yyyyMM = eventTime.slice(0, 7).replace('-', '_');
-        const cycleKey = `paypal_cycle_${subscriptionId}_${yyyyMM}`;
-        const amountUsd = parseFloat(event?.resource?.amount?.total || '0');
-        await processPaypalRenewal(subscriptionId, cycleKey, amountUsd);
-      }
-
-      if (eventType === 'BILLING.SUBSCRIPTION.CANCELLED' || eventType === 'BILLING.SUBSCRIPTION.SUSPENDED') {
-        const subscriptionId = event?.resource?.id;
-        if (!subscriptionId) return res.status(200).json({ received: true });
-
-        const allMerchants = await storage.getAllMerchants();
-        const merchant = allMerchants.find(m => m.paypalSubscriptionId === subscriptionId);
-        if (merchant) {
-          await storage.updateMerchantSubscription(merchant.id, {
-            paypalSubscriptionId: null,
-          });
-          console.log(`[PayPal Webhook] Subscription cancelled/suspended for merchant ${merchant.id}`);
-        }
-      }
-
-      res.status(200).json({ received: true });
-    } catch (error: any) {
-      console.error("[PayPal Webhook] Error:", error);
-      res.status(500).json({ error: "Webhook processing error" });
-    }
-  });
-
-  app.post("/api/paypal/order/:orderID/capture", requireMerchant, async (req, res) => {
-    try {
-      const merchant = await storage.getMerchant(req.session.merchantId!);
-      if (!merchant) {
-        return res.status(404).json({ error: "Merchant not found" });
-      }
-      
-      const pendingOrder = req.session.pendingPaypalOrder;
-      if (!pendingOrder) {
-        return res.status(400).json({ error: "No pending PayPal order found" });
-      }
-      
-      // Capture the PayPal order
-      const captureResponse = await new Promise<any>((resolve, reject) => {
-        const originalJson = res.json.bind(res);
-        res.json = (data: any) => {
-          resolve(data);
-          return res;
-        };
-        capturePaypalOrder(req, res).catch(reject);
-      });
-      
-      // If capture was successful (status COMPLETED)
-      if (captureResponse && captureResponse.status === 'COMPLETED') {
-        // Marketplace addon/booster purchase via PayPal.
-        // paymentContext is set explicitly at order-creation time; checking it here is
-        // robust against callers that pass planId="" (subscription fallback) because the
-        // tag is set before the order reaches PayPal, not inferred from planId at capture.
-        const marketplaceIntent = req.session.pendingMarketplacePayPal;
-        const intentAge = marketplaceIntent ? Date.now() - (marketplaceIntent.setAt ?? 0) : Infinity;
-        const INTENT_TTL_MS = 15 * 60 * 1000; // 15 minutes
-        const nonceMatch = !pendingOrder.intentNonce || !marketplaceIntent?.intentNonce
-          || pendingOrder.intentNonce === marketplaceIntent.intentNonce;
-        const intentValid = !!marketplaceIntent && intentAge <= INTENT_TTL_MS && nonceMatch;
-        if (!intentValid && marketplaceIntent) {
-          delete req.session.pendingMarketplacePayPal;
-        }
-        // If this was tagged as marketplace at order-creation time but intent is now
-        // expired or missing, return a clear activationError so the client can prompt
-        // the user to contact support rather than falling through to plan-activation.
-        if (pendingOrder.paymentContext === "marketplace" && !intentValid) {
-          console.error(`[paypal-marketplace] Capture succeeded but marketplace intent is ${marketplaceIntent ? "expired" : "missing"} for order ${req.params.orderID}`);
-          delete req.session.pendingPaypalOrder;
-          return res.json({
-            ...captureResponse,
-            activated: false,
-            activationError: true,
-            reason: marketplaceIntent ? "intent_expired" : "intent_missing",
-          });
-        }
-        if (intentValid && pendingOrder.paymentContext === "marketplace") {
-          // Defense-in-depth: ensure intent belongs to the authenticated merchant
-          if (marketplaceIntent!.merchantId !== req.session.merchantId) {
-            console.error(`[paypal-marketplace] merchantId mismatch: intent=${marketplaceIntent!.merchantId} session=${req.session.merchantId}`);
-            delete req.session.pendingMarketplacePayPal;
-            delete req.session.pendingPaypalOrder;
-            return res.status(403).json({ error: "Intent merchant mismatch" });
-          }
-          delete req.session.pendingMarketplacePayPal;
-          delete req.session.pendingPaypalOrder;
-
-          const capture = captureResponse.purchase_units?.[0]?.payments?.captures?.[0];
-          const paidAmount = parseFloat(capture?.amount?.value ?? "0");
-          const paidCurrency = (capture?.amount?.currency_code ?? "USD").toUpperCase();
-
-          // Reject if currency wrong or amount is below expected (underpayment guard).
-          if (paidCurrency !== "USD" || paidAmount < marketplaceIntent.amountUsd - 0.01) {
-            console.error(`[paypal-marketplace] Amount mismatch: expected $${marketplaceIntent.amountUsd} USD, got ${paidAmount} ${paidCurrency}`);
-            return res.json({
-              ...captureResponse,
-              activated: false,
-              activationError: true,
-              reason: "amount_mismatch",
-              productType: marketplaceIntent.productType,
-              productId: marketplaceIntent.productId,
-            });
-          }
-
-          const rawRate = await storage.getPlatformSetting("exchange_rate");
-          const amountIDR = Math.round(paidAmount * (rawRate ? parseInt(rawRate) : 17500));
-          const { productType, productId, merchantId } = marketplaceIntent;
-
-          try {
-            if (productType === "addon") {
-              const existing = await storage.getMerchantAddon(merchantId, productId);
-              if (!existing || !existing.isActive) {
-                const calendarToken = productId === "appointment_scheduling"
-                  ? crypto.randomBytes(16).toString("hex") : null;
-                if (existing) {
-                  await storage.updateMerchantAddon(existing.id, {
-                    isActive: true,
-                    subscribedAt: new Date(),
-                    ...(calendarToken && !existing.calendarToken ? { calendarToken } : {}),
-                  });
-                } else {
-                  await storage.createMerchantAddon({
-                    id: "ma_" + crypto.randomBytes(8).toString("hex"),
-                    merchantId,
-                    addonType: productId,
-                    isActive: true,
-                    calendarToken,
-                  });
-                }
-              }
-              await storage.createPaymentTransaction({
-                id: "ptx_" + crypto.randomBytes(8).toString("hex"),
-                merchantId,
-                externalId: req.params.orderID,
-                amount: amountIDR,
-                status: "paid",
-                paymentMethod: "paypal",
-                merchantEmail: merchant.email,
-                merchantCompanyName: merchant.companyName,
-                gatewayResponse: { type: "addon", addonType: productId, paypalOrderId: req.params.orderID },
-                invoiceNumber: "addon_paypal_" + Date.now(),
-              });
-              console.log(`[paypal-marketplace] Addon ${productId} activated for merchant ${merchantId}`);
-              return res.json({ ...captureResponse, activated: true, productType, productId });
-            }
-
-            if (productType === "booster") {
-              const boosterConfig = await storage.getBoosterConfig(productId);
-              if (!boosterConfig) {
-                console.error(`[paypal-marketplace] Booster config not found: ${productId}`);
-                return res.json({
-                  ...captureResponse,
-                  activated: false,
-                  activationError: true,
-                  reason: "booster_config_not_found",
-                  productType,
-                  productId,
-                });
-              }
-              await storage.incrementMerchantQuota(merchantId, boosterConfig.quotaField, boosterConfig.quotaAmount);
-              await storage.createPaymentTransaction({
-                id: "ptx_" + crypto.randomBytes(8).toString("hex"),
-                merchantId,
-                externalId: req.params.orderID,
-                amount: amountIDR,
-                status: "paid",
-                paymentMethod: "paypal",
-                merchantEmail: merchant.email,
-                merchantCompanyName: merchant.companyName,
-                gatewayResponse: { type: "booster", boosterType: productId, paypalOrderId: req.params.orderID, quota: { field: boosterConfig.quotaField, amount: boosterConfig.quotaAmount } },
-                invoiceNumber: "booster_paypal_" + Date.now(),
-              });
-              console.log(`[paypal-marketplace] Booster ${productId} +${boosterConfig.quotaAmount} ${boosterConfig.quotaField} for merchant ${merchantId}`);
-              return res.json({ ...captureResponse, activated: true, productType, productId });
-            }
-          } catch (err) {
-            console.error("[paypal-marketplace] Activation error:", err);
-            return res.json({ ...captureResponse, activated: false, activationError: true, productType, productId });
-          }
-        }
-
-        const plan = await getEffectiveSubscriptionPlan(pendingOrder.planId);
-        if (!plan) {
-          return res.status(400).json({ error: "Invalid plan" });
-        }
-        
-        // Calculate subscription period
-        const now = new Date();
-        const periodEnd = pendingOrder.billingInterval === 'annual'
-          ? new Date(now.getTime() + 365 * 24 * 60 * 60 * 1000)
-          : new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
-        
-        // Get USD amount from capture
-        const purchaseUnit = captureResponse.purchase_units?.[0];
-        const capturedAmount = purchaseUnit?.payments?.captures?.[0]?.amount?.value;
-        const amountUSD = parseFloat(capturedAmount || pendingOrder.amount);
-        
-        // Convert to IDR for billing record
-        const savedRate = await storage.getPlatformSetting("exchange_rate");
-        const exchangeRate = savedRate ? parseInt(savedRate) : 17500;
-        const amountIDR = Math.round(amountUSD * exchangeRate);
-        
-        // Create billing transaction record
-        await storage.createBillingTransaction({
-          merchantId: merchant.id,
-          amount: amountIDR,
-          status: 'completed',
-          gatewayName: 'PayPal',
-          externalId: req.params.orderID,
-          paymentMethod: 'paypal',
-          planId: pendingOrder.planId,
-          billingInterval: pendingOrder.billingInterval,
-          amountUsd: amountUSD,
-          currency: 'USD',
-          description: `${plan.name} Subscription - ${pendingOrder.billingInterval === 'annual' ? 'Annual' : 'Monthly'}`,
-        });
-        
-        // Update merchant subscription
-        await storage.updateMerchantSubscription(merchant.id, {
-          subscriptionPlanId: pendingOrder.planId,
-          subscriptionStatus: 'active',
-          subscriptionInterval: pendingOrder.billingInterval,
-          subscriptionCurrentPeriodEnd: periodEnd,
-          subscriptionCancelAtPeriodEnd: false,
-          pendingTransactionId: null,
-          scheduledPlanId: null,
-          scheduledPlanActivationDate: null,
-          expiryReminder7dSentAt: null,
-          expiryReminder3dSentAt: null,
-        });
-
-        await storage.clearSessionLimitFallback(merchant.id);
-        
-        // Clear pending order from session
-        delete req.session.pendingPaypalOrder;
-        
-        console.log(`PayPal payment completed for merchant ${merchant.id}: Plan ${pendingOrder.planId}, Amount: $${amountUSD}`);
-        
-        return res.json({
-          ...captureResponse,
-          subscriptionActivated: true,
-          planId: pendingOrder.planId,
-          planName: plan.name,
-          periodEnd: periodEnd.toISOString(),
-        });
-      }
-      
-      return res.json(captureResponse);
-    } catch (error: any) {
-      console.error("PayPal capture error:", error);
-      res.status(500).json({ error: error.message || "Failed to capture PayPal order" });
-    }
-  });
+  registerPaymentRoutes(app, { requireMerchant, requireAdmin });
 
   // Crypto prices cache (60 second TTL)
   interface CryptoPriceCache {
@@ -13692,130 +12951,33 @@ Rules:
   app.get("/api/billing/payment-status/:transactionId", requireMerchant, async (req, res) => {
     try {
       const { transactionId } = req.params;
-      const merchant = await storage.getMerchant(req.session.merchantId!);
-      
-      if (!merchant) {
-        return res.status(404).json({ error: "Merchant not found" });
-      }
-      
-      if (merchant.pendingTransactionId !== transactionId) {
-        return res.status(400).json({ error: "Transaction not found or does not belong to this merchant" });
-      }
-      
-      // First, try to get local transaction data as backup
-      let localTransaction = null;
-      try {
-        localTransaction = await storage.getPaymentTransactionByExternalId(transactionId);
-      } catch (localErr) {
-        console.warn("Could not fetch local transaction:", localErr);
-      }
-      
-      // Try to check status from gateway
-      const statusResult = await checkPaymentStatus(transactionId);
-      
-      if (!statusResult.success) {
-        // Gateway failed - use local data if available
-        console.warn("Gateway status check failed, using local data:", statusResult.error);
-        
-        if (localTransaction) {
-          // Extract payment details from gatewayResponse if available
-          const gatewayResponse = localTransaction.gatewayResponse as Record<string, any> || {};
-          
-          // Return data from local database
-          return res.json({
-            status: localTransaction.status || 'PENDING',
-            paidAt: localTransaction.paidAt,
-            transactionId: transactionId,
-            orderId: localTransaction.invoiceNumber,
-            amount: localTransaction.amount,
-            amountFormatted: `Rp ${localTransaction.amount.toLocaleString('id-ID')}`,
-            paymentMethod: localTransaction.paymentMethod || 'qris',
-            planId: localTransaction.planId,
-            planName: localTransaction.planName,
-            billingInterval: localTransaction.subscriptionMonths === 12 ? 'annual' : 'monthly',
-            qrisString: gatewayResponse.qrisString || gatewayResponse.qris_string,
-            qrisUrl: localTransaction.qrisUrl,
-            vaNumber: gatewayResponse.vaNumber || gatewayResponse.va_number,
-            bankCode: gatewayResponse.bankCode || gatewayResponse.bank_code,
-            expiryTime: localTransaction.expiresAt?.toISOString(),
-            fromLocalDb: true,
-            gatewayError: statusResult.error,
-          });
-        }
-        
-        // No local data and gateway failed - return error
-        return res.status(500).json({ error: statusResult.error || "Failed to check status" });
-      }
-      
-      // Gateway returned data - activate subscription if PAID/SETTLED but not yet activated (safety net)
-      const isPaidOrSettled = statusResult.data?.status === 'PAID' || statusResult.data?.status === 'SETTLED';
-      if (isPaidOrSettled && localTransaction && localTransaction.status === 'pending') {
-        try {
-          const gr = localTransaction.gatewayResponse as Record<string, any> || {};
-          const txPlanId = localTransaction.planId || gr.planId;
-          const txMerchantId = localTransaction.merchantId || gr.merchantId;
-          const txBillingInterval = localTransaction.subscriptionMonths === 12 ? 'annual' : (gr.billingInterval || 'monthly');
-          const txIsDowngrade = gr.isDowngrade === 'true';
-          const txScheduledDate = gr.scheduledActivationDate ? new Date(gr.scheduledActivationDate) : null;
-
-          const txType = gr.type || 'plan';
-
-          if (txType === 'addon' && gr.addonType && txMerchantId) {
-            // Addon safety-net: activate addon if not yet active
-            const addonRecord = await storage.getMerchantAddon(txMerchantId, gr.addonType);
-            const isOnTrial = addonRecord?.trialEndsAt && new Date(addonRecord.trialEndsAt) > new Date();
-            if (!addonRecord?.isActive || isOnTrial) {
-              if (addonRecord) {
-                await storage.updateMerchantAddon(addonRecord.id, { isActive: true, trialEndsAt: null });
-              } else {
-                const addonId = "mat_" + crypto.randomBytes(8).toString("hex");
-                await storage.createMerchantAddon({ id: addonId, merchantId: txMerchantId, addonType: gr.addonType, isActive: true, calendarToken: null });
-              }
-              await storage.updatePaymentTransaction(localTransaction.id, { status: 'paid', paidAt: new Date() });
-              console.log(`[payment-status] Safety-net addon activation: merchant=${txMerchantId} addon=${gr.addonType}`);
-            }
-          } else if (txPlanId && txMerchantId) {
-            const currentMerchant = await storage.getMerchant(txMerchantId);
-            // Only activate if subscription isn't already active with a future period end
-            const alreadyActive = currentMerchant?.subscriptionPlanId === txPlanId
-              && currentMerchant?.subscriptionStatus === 'active'
-              && currentMerchant?.currentPeriodEnd
-              && new Date(currentMerchant.currentPeriodEnd) > new Date();
-
-            if (!alreadyActive) {
-              const { PaymentWebhookHandler } = await import('./twelvePayWebhook');
-              if (txIsDowngrade && txScheduledDate && new Date() < txScheduledDate) {
-                await PaymentWebhookHandler.scheduleSubscriptionDowngrade(txMerchantId, txPlanId, txBillingInterval, localTransaction.id, txScheduledDate);
-              } else {
-                await PaymentWebhookHandler.activateSubscription(txMerchantId, txPlanId, txBillingInterval, localTransaction.id);
-              }
-              await storage.updatePaymentTransaction(localTransaction.id, { status: 'paid', paidAt: new Date() });
-              console.log(`[payment-status] Safety-net activation for merchant ${txMerchantId} plan ${txPlanId}`);
-            }
-          }
-        } catch (activationErr) {
-          console.error('[payment-status] Safety-net activation error:', activationErr);
-        }
+      const merchantId = req.session.merchantId!;
+      const stored = await storage.getPaymentTransactionByExternalId(transactionId);
+      if (!stored || stored.merchantId !== merchantId) {
+        return res.status(404).json({ error: "Transaction not found" });
       }
 
-      // Merge with local data if available
-      const gatewayResponse = localTransaction?.gatewayResponse as Record<string, any> || {};
+      const { transaction, error } = await pollLegacyMerchantPayment(transactionId, merchantId);
+      const gatewayResponse = transaction.gatewayResponse as Record<string, any> || {};
       res.json({
-        status: statusResult.data?.status || 'PENDING',
-        paidAt: statusResult.data?.paidAt,
-        transactionId: statusResult.data?.transactionId || transactionId,
-        orderId: statusResult.data?.orderId,
-        amount: statusResult.data?.amount || localTransaction?.amount,
-        amountFormatted: statusResult.data?.amount ? `Rp ${statusResult.data.amount.toLocaleString('id-ID')}` : localTransaction?.amount ? `Rp ${localTransaction.amount.toLocaleString('id-ID')}` : undefined,
-        paymentMethod: statusResult.data?.paymentMethod || localTransaction?.paymentMethod,
-        planId: localTransaction?.planId,
-        planName: localTransaction?.planName,
-        billingInterval: localTransaction?.subscriptionMonths === 12 ? 'annual' : 'monthly',
+        status: (transaction.status || 'pending').toUpperCase(),
+        reconciliationPending: transaction.status === 'paid_review',
+        paidAt: transaction.paidAt,
+        transactionId,
+        orderId: transaction.invoiceNumber || transaction.externalId,
+        amount: transaction.amount,
+        amountFormatted: `Rp ${transaction.amount.toLocaleString('id-ID')}`,
+        paymentMethod: transaction.paymentMethod || 'qris',
+        planId: transaction.planId,
+        planName: transaction.planName,
+        billingInterval: transaction.subscriptionMonths === 12 ? 'annual' : 'monthly',
         qrisString: gatewayResponse.qrisString || gatewayResponse.qris_string,
-        qrisUrl: localTransaction?.qrisUrl,
+        qrisUrl: transaction.qrisUrl,
         vaNumber: gatewayResponse.vaNumber || gatewayResponse.va_number,
         bankCode: gatewayResponse.bankCode || gatewayResponse.bank_code,
-        expiryTime: localTransaction?.expiresAt?.toISOString(),
+        expiryTime: transaction.expiresAt?.toISOString(),
+        fromLocalDb: true,
+        gatewayError: error,
       });
     } catch (error: any) {
       console.error("Payment status check error:", error);
@@ -13828,28 +12990,21 @@ Rules:
     try {
       const { transactionId } = req.params;
       const merchantId = req.session.merchantId!;
-
-      const localTx = await storage.getPaymentTransactionByExternalId(transactionId);
-
-      // Ownership check: ensure the transaction belongs to this merchant
-      if (!localTx || localTx.merchantId !== merchantId) {
+      const stored = await storage.getPaymentTransactionByExternalId(transactionId);
+      if (!stored || stored.merchantId !== merchantId) {
         return res.status(404).json({ error: "Transaction not found" });
       }
 
-      const gatewayStatus = await checkPaymentStatus(transactionId);
-
-      const status = (gatewayStatus.success && gatewayStatus.data?.status)
-        ? gatewayStatus.data.status
-        : (localTx.status?.toUpperCase() || "PENDING");
-
-      const gr = localTx.gatewayResponse as Record<string, any> || {};
+      const { transaction } = await pollLegacyMerchantPayment(transactionId, merchantId);
+      const gr = transaction.gatewayResponse as Record<string, any> || {};
       return res.json({
-        status,
+        status: (transaction.status || 'pending').toUpperCase(),
+        reconciliationPending: transaction.status === 'paid_review',
         transactionId,
         addonType: gr.addonType || null,
         type: gr.type || "subscription",
-        amount: localTx.amount,
-        paidAt: gatewayStatus.data?.paidAt || localTx.paidAt,
+        amount: transaction.amount,
+        paidAt: transaction.paidAt,
       });
     } catch (err: any) {
       console.error("check-payment error:", err);
@@ -13943,66 +13098,19 @@ Rules:
         return res.json({ synced: false, message: "No pending transaction" });
       }
       
-      const statusResult = await checkPaymentStatus(merchant.pendingTransactionId);
-      
-      if (!statusResult.success) {
-        return res.json({ synced: false, message: "Failed to check payment status" });
-      }
-      
-      if (statusResult.data?.status === 'PAID' || statusResult.data?.status === 'SETTLED') {
-        // Get plan info from local transaction DB record (not from orderId which is now a short numeric ID)
-        const localTx = await storage.getPaymentTransactionByExternalId(merchant.pendingTransactionId);
-        const gr = (localTx?.gatewayResponse as Record<string, any>) || {};
-        const planId = (localTx?.planId || gr.planId || '') as SubscriptionPlanId;
-        const billingInterval = gr.billingInterval || (localTx?.subscriptionMonths === 12 ? 'annual' : 'monthly');
-        
-        if (planId && subscriptionPlans[planId]) {
-          const periodEnd = new Date();
-          if (billingInterval === 'annual') {
-            periodEnd.setFullYear(periodEnd.getFullYear() + 1);
-          } else {
-            periodEnd.setMonth(periodEnd.getMonth() + 1);
-          }
-          
-          await storage.updateMerchantSubscription(merchantId, {
-            subscriptionPlanId: planId,
-            subscriptionStatus: 'active',
-            paymentSubscriptionId: statusResult.data.transactionId,
-            lastInvoiceId: statusResult.data.transactionId,
-            currentPeriodEnd: periodEnd,
-            billingInterval,
-            pendingTransactionId: null,
-            conversationsUsed: 0,
-            conversationsResetAt: new Date(),
-            expiryReminder7dSentAt: null,
-            expiryReminder3dSentAt: null,
-          });
-
-          await storage.clearSessionLimitFallback(merchantId);
-          
-          // Create notification for plan activation via billing sync
-          const planName = subscriptionPlans[planId]?.name || planId;
-          const billingText = billingInterval === 'annual' ? 'Annual' : 'Monthly';
-          await storage.createMerchantNotification({
-            merchantId,
-            type: "subscription",
-            title: "Plan Activated",
-            message: `Your ${planName} plan (${billingText}) is now active until ${periodEnd.toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' })}.`,
-            metadata: { planId, planName, billingInterval, expiresAt: periodEnd.toISOString(), status: "active" },
-            actionUrl: "/dashboard/billing",
-            actionLabel: "View Billing",
-            isRead: false,
-          });
-          
-          return res.json({ 
-            synced: true, 
-            planId,
-            message: `Plan updated to ${planId}` 
-          });
-        }
-      }
-      
-      res.json({ synced: false, message: "Payment not yet confirmed" });
+      const { transaction } = await pollLegacyMerchantPayment(merchant.pendingTransactionId, merchantId);
+      await clearClosedLegacyPendingPayment(merchantId, merchant.pendingTransactionId);
+      const status = transaction.status || 'pending';
+      const reconciliationPending = status === 'paid_review';
+      res.json({
+        synced: status === 'paid' || status === 'completed',
+        status,
+        reconciliationPending,
+        planId: transaction.planId,
+        message: reconciliationPending
+          ? "Payment received; entitlement confirmation is pending"
+          : status === 'paid' || status === 'completed' ? "Payment already recorded" : "Payment not yet confirmed",
+      });
     } catch (error: any) {
       console.error("Billing sync error:", error);
       res.status(500).json({ error: error.message || "Failed to sync billing" });
@@ -16437,79 +15545,6 @@ Rules:
       });
     } catch (error: any) {
       console.error("Payment test error:", error);
-      res.status(500).json({ 
-        success: false, 
-        error: error.message || "Connection test failed" 
-      });
-    }
-  });
-
-  // ============ PayPal Integration (Admin) ============
-  
-  // Get PayPal configuration status (never expose actual keys)
-  app.get("/api/admin/payment/paypal/config", requireAdmin, async (req, res) => {
-    try {
-      const hasClientId = !!process.env.PAYPAL_CLIENT_ID;
-      const hasClientSecret = !!process.env.PAYPAL_CLIENT_SECRET;
-      const isConfigured = hasClientId && hasClientSecret;
-      
-      // Get masked key preview (first 4 and last 4 chars only)
-      const maskKey = (key: string | undefined) => {
-        if (!key || key.length < 12) return null;
-        return `${key.substring(0, 4)}${"*".repeat(Math.min(key.length - 8, 20))}${key.substring(key.length - 4)}`;
-      };
-      
-      res.json({
-        isConfigured,
-        hasClientId,
-        hasClientSecret,
-        clientIdPreview: maskKey(process.env.PAYPAL_CLIENT_ID),
-      });
-    } catch (error) {
-      console.error("Get PayPal config error:", error);
-      res.status(500).json({ error: "Server error" });
-    }
-  });
-
-  // Test PayPal connection
-  app.post("/api/admin/payment/paypal/test", requireAdmin, async (req, res) => {
-    try {
-      const clientId = process.env.PAYPAL_CLIENT_ID;
-      const clientSecret = process.env.PAYPAL_CLIENT_SECRET;
-      
-      if (!clientId || !clientSecret) {
-        return res.status(400).json({ 
-          success: false, 
-          error: "PayPal not configured. Please add PAYPAL_CLIENT_ID and PAYPAL_CLIENT_SECRET in Secrets." 
-        });
-      }
-      
-      // Test connection by getting an access token from PayPal
-      const auth = Buffer.from(`${clientId}:${clientSecret}`).toString('base64');
-      const response = await fetch('https://api-m.sandbox.paypal.com/v1/oauth2/token', {
-        method: 'POST',
-        headers: {
-          'Authorization': `Basic ${auth}`,
-          'Content-Type': 'application/x-www-form-urlencoded',
-        },
-        body: 'grant_type=client_credentials',
-      });
-      
-      if (response.ok) {
-        await storage.setPlatformSetting("paypal_last_tested", new Date().toISOString());
-        res.json({ 
-          success: true, 
-          message: "PayPal connection successful! API credentials are valid.",
-        });
-      } else {
-        const error = await response.json();
-        res.json({ 
-          success: false, 
-          error: error.error_description || "PayPal connection test failed. Please verify your credentials." 
-        });
-      }
-    } catch (error: any) {
-      console.error("PayPal test error:", error);
       res.status(500).json({ 
         success: false, 
         error: error.message || "Connection test failed" 
@@ -21404,6 +20439,7 @@ ${systemCtx || `Business name: ${merchant.companyName || merchant.officialWebsit
       });
       
       if (existingSession) {
+        if (!await guardCustomerChatSession(pool, req, res, existingSession.id)) return;
         // Get messages for this session
         const sessionMessages = await storage.getMessages(existingSession.id);
         
@@ -21440,6 +20476,7 @@ ${systemCtx || `Business name: ${merchant.companyName || merchant.officialWebsit
       
       // Only treat as a returning user if they have a real, non-empty customer name
       // (not an auto-generated visitor placeholder like "VisitorXYZ" in any casing)
+      if (previousSession && !await guardCustomerChatSession(pool, req, res, previousSession.id)) return;
       const prevName = previousSession?.customerName?.trim();
       if (prevName && !prevName.toLowerCase().startsWith("visitor")) {
         return res.json({
@@ -26118,143 +25155,8 @@ Your Telegram integration is working correctly!`;
   
   // Create payment order
   // Security: Validates JWT, checks site/merchant status, normalizes order ID
-  app.post("/api/payment/create-order", async (req, res) => {
-    try {
-      const { token, amount, channel } = req.body;
-      
-      if (!token || !amount) {
-        return res.status(400).json({ error: "Missing required fields" });
-      }
-      
-      // Validate amount is a valid nominal
-      if (typeof amount !== "number" || amount < 10000 || amount > 10000000) {
-        return res.status(400).json({ error: "Invalid amount" });
-      }
-      
-      const jwt = await import("jsonwebtoken");
-      const JWT_SECRET = getTopupJwtSecret();
-      if (!JWT_SECRET) return res.status(503).json({ error: "Top-up temporarily unavailable" });
-      
-      let decoded: {
-        type?: string;
-        merchant_id: string;
-        site_id: string;
-        site_code: string;
-        current_domain: string;
-        user_id: string;
-        return_url: string;
-      };
-      
-      try {
-        decoded = jwt.default.verify(token, JWT_SECRET, { algorithms: ["HS256"] }) as typeof decoded;
-      } catch (jwtError) {
-        return res.status(401).json({ error: "Invalid or expired token" });
-      }
-      
-      // Verify token type
-      if (decoded.type !== "topup_session") {
-        return res.status(401).json({ error: "Invalid token type" });
-      }
-      
-      // Verify site is still valid
-      const site = await storage.getWidgetSite(decoded.site_id);
-      if (!site || !site.isActive || !site.isTopupEnabled) {
-        return res.status(403).json({ error: "Site is not available for top-up" });
-      }
-      
-      // Verify merchant ID matches
-      if (site.merchantId !== decoded.merchant_id) {
-        return res.status(401).json({ error: "Token mismatch" });
-      }
-      
-      // Generate normalized domain tag for order ID
-      // Only alphanumeric characters, max 5 chars
-      const domTag = (decoded.current_domain || "UNKN")
-        .replace(/\.[a-zA-Z]+$/, "") // remove TLD
-        .replace(/[^a-zA-Z0-9]/g, "") // remove all non-alphanumeric
-        .substring(0, 5)
-        .toUpperCase()
-        .padEnd(3, "X"); // ensure min 3 chars
-      
-      const timestamp = Date.now();
-      const rand = crypto.randomBytes(2).toString("hex").toUpperCase();
-      const orderId = `CVT-${decoded.site_code}-${domTag}-${timestamp}-${rand}`;
-      
-      // Create order in database
-      const order = await storage.createCoinOrder({
-        orderId,
-        merchantId: decoded.merchant_id,
-        siteId: decoded.site_id,
-        userId: decoded.user_id,
-        amount,
-        channelRequested: channel || "AUTO",
-        status: "PENDING",
-        currentDomain: decoded.current_domain,
-        returnUrl: decoded.return_url,
-        expiresAt: new Date(Date.now() + 30 * 60 * 1000), // 30 minutes
-      });
-      
-      // Call 12Pay API to create QRIS payment
-      const { isPaymentGatewayConfigured, createQRISPayment: createQRIS } = await import("./twelvePayClient");
-      const gatewayConfigured = await isPaymentGatewayConfigured();
-      
-      let paymentData: {
-        type: string;
-        qr_string: string | null;
-        qris_image_url: string | null;
-        transaction_id: string | null;
-        va_number: null;
-        expiry_time: string;
-      };
-
-      if (gatewayConfigured) {
-        const qrisResult = await createQRIS({
-          merchantId: decoded.merchant_id,
-          orderId,
-          amount,
-          description: `Top-up coins`,
-          expiryMinutes: 5, // QRIS: 5 minutes
-          callbackUrl: `${process.env.APP_URL || ""}/webhook/twelvepay`,
-        });
-
-        if (!qrisResult.success || !qrisResult.data) {
-          console.error("12Pay QRIS creation failed:", qrisResult.error);
-          return res.status(502).json({ error: qrisResult.error || "Gagal membuat pembayaran. Silakan coba lagi." });
-        }
-
-        paymentData = {
-          type: "QRIS",
-          qr_string: qrisResult.data.qrisString || null,
-          qris_image_url: qrisResult.data.qrisImageUrl || null,
-          transaction_id: qrisResult.data.transactionId || null,
-          va_number: null,
-          expiry_time: qrisResult.data.expiryTime,
-        };
-
-        // Store gateway reference for status checks
-        await storage.updateCoinOrder(order.id, {
-          paymentType: "QRIS",
-          paymentData: paymentData as any,
-          gatewayRef: qrisResult.data.transactionId || null,
-        });
-      } else {
-        // Gateway not configured — return error so admin knows to configure it
-        console.error("Payment gateway not configured. Cannot create QRIS order.");
-        return res.status(503).json({ error: "Payment gateway belum dikonfigurasi. Hubungi administrator." });
-      }
-      
-      res.json({
-        success: true,
-        order_id: orderId,
-        amount,
-        payment_type: "QRIS",
-        payment_data: paymentData,
-        expires_at: paymentData.expiry_time,
-      });
-    } catch (error) {
-      console.error("Create order error:", error);
-      res.status(500).json({ error: "Server error" });
-    }
+  app.post("/api/payment/create-order", async (_req, res) => {
+    return res.status(503).json({ error: "Top-up payments are being prepared. Existing payment confirmations remain available.", code: "TOPUP_PAYMENTS_UNAVAILABLE" });
   });
   
   // Check payment status
@@ -26271,69 +25173,17 @@ Your Telegram integration is working correctly!`;
         return res.status(404).json({ error: "Order not found" });
       }
 
-      // If order is still PENDING and has a gateway ref, check 12Pay directly
-      // This acts as a fallback if the webhook was delayed or missed
-      if (order.status === "PENDING" && order.gatewayRef) {
-        try {
-          const { checkPaymentStatus } = await import("./twelvePayClient");
-          const gatewayStatus = await checkPaymentStatus(order.gatewayRef);
-          if (gatewayStatus.success && gatewayStatus.data) {
-            const gwStatus = gatewayStatus.data.status?.toUpperCase();
-            if (gwStatus === "PAID" || gwStatus === "SUCCESS" || gwStatus === "SETTLEMENT") {
-              await storage.updateCoinOrder(order.id, {
-                status: "PAID",
-                paidAt: gatewayStatus.data.paidAt ? new Date(gatewayStatus.data.paidAt) : new Date(),
-                paymentType: gatewayStatus.data.paymentMethod || order.paymentType,
-              });
-              // Mark as COMPLETED immediately (no coin API yet)
-              await storage.updateCoinOrder(order.id, {
-                status: "COMPLETED",
-                creditedAt: new Date(),
-              });
-              // Re-fetch updated order
-              const updatedOrder = await storage.getCoinOrderByOrderId(order_id);
-              return res.json({
-                success: true,
-                order_id: updatedOrder!.orderId,
-                status: updatedOrder!.status,
-                amount: updatedOrder!.amount,
-                payment_type: updatedOrder!.paymentType,
-                paid_at: updatedOrder!.paidAt,
-                credited_at: updatedOrder!.creditedAt,
-                return_url: updatedOrder!.returnUrl,
-              });
-            } else if (gwStatus === "EXPIRED" || gwStatus === "FAILED" || gwStatus === "CANCELLED") {
-              await storage.updateCoinOrder(order.id, {
-                status: gwStatus,
-                errorMessage: `Payment ${gwStatus.toLowerCase()} via gateway`,
-              });
-              const updatedOrder = await storage.getCoinOrderByOrderId(order_id);
-              return res.json({
-                success: true,
-                order_id: updatedOrder!.orderId,
-                status: updatedOrder!.status,
-                amount: updatedOrder!.amount,
-                payment_type: updatedOrder!.paymentType,
-                paid_at: updatedOrder!.paidAt,
-                credited_at: updatedOrder!.creditedAt,
-                return_url: updatedOrder!.returnUrl,
-              });
-            }
-          }
-        } catch (gwError) {
-          console.warn("Gateway status check failed, using DB status:", gwError);
-        }
-      }
-      
+      const currentOrder = await pollLegacyCoinOrder(order);
       res.json({
         success: true,
-        order_id: order.orderId,
-        status: order.status,
-        amount: order.amount,
-        payment_type: order.paymentType,
-        paid_at: order.paidAt,
-        credited_at: order.creditedAt,
-        return_url: order.returnUrl,
+        order_id: currentOrder.orderId,
+        status: currentOrder.status,
+        reconciliationPending: currentOrder.status === 'PAID_BUT_NOT_CREDITED',
+        amount: currentOrder.amount,
+        payment_type: currentOrder.paymentType,
+        paid_at: currentOrder.paidAt,
+        credited_at: currentOrder.creditedAt,
+        return_url: currentOrder.returnUrl,
       });
     } catch (error) {
       console.error("Payment status error:", error);
@@ -26362,7 +25212,7 @@ Your Telegram integration is working correctly!`;
       const rawPayload: Buffer | string = (req as any).rawBody instanceof Buffer
         ? (req as any).rawBody
         : JSON.stringify(req.body);
-      const isValid = await verifyWebhookSignatureAsync(rawPayload, reqTimestamp, receivedSignature, "/webhook/twelvepay");
+      const isValid = await verifyWebhookSignatureAsync(rawPayload, reqTimestamp, receivedSignature, "/webhook/twelvepay", order_id);
       if (!isValid) {
         console.warn("12Pay webhook: signature mismatch — rejecting");
         return res.status(401).json({ error: "Invalid signature" });
@@ -26381,51 +25231,8 @@ Your Telegram integration is working correctly!`;
         return res.status(400).json({ error: "Amount mismatch" });
       }
       
-      if (status === "PAID") {
-        // Update order to PAID
-        await storage.updateCoinOrder(order.id, {
-          status: "PAID",
-          paidAt: new Date(),
-          gatewayRef: payment_ref,
-          paymentType: payment_type,
-        });
-        
-        // TODO: Call merchant's coin API to credit coins
-        // const site = await storage.getWidgetSite(order.siteId);
-        // if (site?.coinApiBaseUrl) {
-        //   try {
-        //     const creditResult = await creditCoinsToUser(site, order);
-        //     if (creditResult.success) {
-        //       await storage.updateCoinOrder(order.id, {
-        //         status: "COMPLETED",
-        //         creditedAt: new Date(),
-        //       });
-        //     } else {
-        //       await storage.updateCoinOrder(order.id, {
-        //         status: "PAID_BUT_NOT_CREDITED",
-        //         errorMessage: creditResult.error,
-        //       });
-        //     }
-        //   } catch (e) {
-        //     await storage.updateCoinOrder(order.id, {
-        //       status: "PAID_BUT_NOT_CREDITED",
-        //       errorMessage: "Failed to credit coins",
-        //     });
-        //   }
-        // }
-        
-        // For now, mark as completed since we don't have coin API integration
-        await storage.updateCoinOrder(order.id, {
-          status: "COMPLETED",
-          creditedAt: new Date(),
-        });
-      } else if (status === "FAILED" || status === "EXPIRED") {
-        await storage.updateCoinOrder(order.id, {
-          status: status,
-          errorMessage: `Payment ${status.toLowerCase()}`,
-        });
-      }
-      
+      await applyLegacyCoinTransition(order.id, status, payment_ref, payment_type);
+
       res.json({ success: true });
     } catch (error) {
       console.error("Webhook error:", error);
@@ -27330,194 +26137,8 @@ Please create a comprehensive help center article that would be useful for custo
   // CUSTOMER APP API (chat.chatvice.app)
   // ============================================================================
   
-  // Request OTP for phone verification using Twilio Verify API
-  app.post("/api/customer/request-otp", async (req, res) => {
-    try {
-      const { phoneNumber, countryCode, method } = req.body;
-      
-      if (!phoneNumber) {
-        return res.status(400).json({ error: "Phone number is required" });
-      }
-      
-      // Validate delivery method - Twilio Verify only supports 'sms' and 'whatsapp'
-      const deliveryMethod: 'sms' | 'whatsapp' = method === 'whatsapp' ? 'whatsapp' : 'sms';
-      
-      // Normalize phone number to E.164 format
-      const { normalizePhoneNumber, sendVerifyOTP } = await import("./twilio");
-      const normalizedPhone = normalizePhoneNumber(phoneNumber, countryCode || "+1");
-      
-      // Send OTP via Twilio Verify API
-      const result = await sendVerifyOTP(normalizedPhone, deliveryMethod);
-      
-      const methodLabel = deliveryMethod === 'whatsapp' ? 'WhatsApp' : 'SMS';
-      res.json({ 
-        success: true, 
-        message: `OTP sent via ${methodLabel}`,
-        phoneNumber: normalizedPhone,
-        method: deliveryMethod,
-        status: result.status,
-      });
-    } catch (error: any) {
-      console.error("Request OTP error:", error);
-      const errorMessage = error?.message || "Failed to send OTP. Please try again.";
-      res.status(500).json({ error: errorMessage });
-    }
-  });
-  
-  // Check if phone number exists and has PIN set (for login flow decision)
-  app.post("/api/customer/check-phone", async (req, res) => {
-    try {
-      const { phoneNumber, countryCode } = req.body;
-      
-      if (!phoneNumber) {
-        return res.status(400).json({ error: "Phone number is required" });
-      }
-      
-      // Normalize phone number to E.164 format
-      const { normalizePhoneNumber } = await import("./twilio");
-      const normalizedPhone = normalizePhoneNumber(phoneNumber, countryCode || "+62");
-      
-      // Check if customer exists
-      const customer = await storage.getCustomerByPhone(normalizedPhone);
-      
-      if (customer && customer.pinCode && customer.isProfileCompleted) {
-        // Customer exists with PIN - use PIN login
-        return res.json({ 
-          exists: true, 
-          hasPIN: true,
-          phoneNumber: normalizedPhone,
-          displayName: customer.displayName,
-        });
-      } else if (customer) {
-        // Customer exists but no PIN - need OTP + profile completion
-        return res.json({ 
-          exists: true, 
-          hasPIN: false,
-          phoneNumber: normalizedPhone,
-        });
-      } else {
-        // New customer - need OTP signup
-        return res.json({ 
-          exists: false, 
-          hasPIN: false,
-          phoneNumber: normalizedPhone,
-        });
-      }
-    } catch (error) {
-      console.error("Check phone error:", error);
-      res.status(500).json({ error: "Server error" });
-    }
-  });
-  
-  // Login with phone + PIN
-  app.post("/api/customer/login-pin", async (req, res) => {
-    try {
-      const { phoneNumber, pinCode } = req.body;
-      
-      if (!phoneNumber || !pinCode) {
-        return res.status(400).json({ error: "Phone number and PIN are required" });
-      }
-      
-      // Get customer by phone
-      const customer = await storage.getCustomerByPhone(phoneNumber);
-      
-      if (!customer || !customer.pinCode) {
-        return res.status(401).json({ error: "Invalid phone number or PIN" });
-      }
-      
-      // Verify PIN
-      const isValid = await bcrypt.compare(pinCode, customer.pinCode);
-      
-      if (!isValid) {
-        return res.status(401).json({ error: "Invalid phone number or PIN" });
-      }
-      
-      // Update last active
-      await storage.updateCustomer(customer.id, {
-        lastActiveAt: new Date(),
-      });
-      
-      // Set session
-      req.session.userId = customer.id;
-      req.session.userType = "customer";
-      
-      res.json({ 
-        success: true, 
-        customer: {
-          id: customer.id,
-          phoneNumber: customer.phoneNumber,
-          displayName: customer.displayName,
-          avatarUrl: customer.avatarUrl,
-          email: customer.email,
-          isPhoneVerified: customer.isPhoneVerified,
-          isProfileCompleted: customer.isProfileCompleted,
-        },
-      });
-    } catch (error) {
-      console.error("Login PIN error:", error);
-      res.status(500).json({ error: "Login failed" });
-    }
-  });
-  
-  // Verify OTP and login/register customer using Twilio Verify API
-  app.post("/api/customer/verify-otp", async (req, res) => {
-    try {
-      const { phoneNumber, code, displayName } = req.body;
-      
-      if (!phoneNumber || !code) {
-        return res.status(400).json({ error: "Phone number and code are required" });
-      }
-      
-      // Verify OTP using Twilio Verify API
-      const { checkVerifyOTP } = await import("./twilio");
-      const result = await checkVerifyOTP(phoneNumber, code);
-      
-      if (!result.success) {
-        return res.status(400).json({ error: "Invalid or expired code. Please try again." });
-      }
-      
-      // Check if customer already exists
-      let customer = await storage.getCustomerByPhone(phoneNumber);
-      
-      if (!customer) {
-        // Create new customer
-        customer = await storage.createCustomer({
-          phoneNumber,
-          displayName: displayName || null,
-          isPhoneVerified: true,
-        });
-      } else {
-        // Update existing customer
-        customer = await storage.updateCustomer(customer.id, {
-          isPhoneVerified: true,
-          lastActiveAt: new Date(),
-        });
-      }
-      
-      // Set session
-      req.session.userId = customer!.id;
-      req.session.userType = "customer";
-      
-      res.json({ 
-        success: true, 
-        customer: {
-          id: customer!.id,
-          phoneNumber: customer!.phoneNumber,
-          displayName: customer!.displayName,
-          avatarUrl: customer!.avatarUrl,
-          email: customer!.email,
-          isPhoneVerified: customer!.isPhoneVerified,
-          isProfileCompleted: customer!.isProfileCompleted,
-        },
-      });
-    } catch (error: any) {
-      console.error("Verify OTP error:", error);
-      // Pass through specific error messages from Twilio
-      const errorMessage = error?.message || "Failed to verify OTP";
-      res.status(500).json({ error: errorMessage });
-    }
-  });
-  
+  // Customer email authentication and legacy phone + PIN routes are registered above.
+
   // Get current customer
   app.get("/api/customer/me", async (req, res) => {
     try {
@@ -27539,7 +26160,10 @@ Please create a comprehensive help center article that would be useful for custo
         customer = await storage.updateCustomer(customerId, { personalId }) || customer;
       }
       
+      const verifiedIdentity = await pool.query("SELECT email FROM customer_email_identities WHERE customer_id=$1", [customerId]);
       res.json({
+        verifiedEmail: verifiedIdentity.rows[0]?.email || null,
+        isEmailVerified: !!verifiedIdentity.rowCount,
         id: customer.id,
         personalId: customer.personalId,
         phoneNumber: customer.phoneNumber,
@@ -27590,64 +26214,6 @@ Please create a comprehensive help center article that would be useful for custo
   });
   
   // Update customer profile
-  app.patch("/api/customer/profile", async (req, res) => {
-    try {
-      const customerId = req.session.userId;
-      const userType = req.session.userType;
-      
-      if (!customerId || userType !== "customer") {
-        return res.status(401).json({ error: "Not authenticated" });
-      }
-      
-      const { displayName, email, avatarUrl, notificationsEnabled, pinCode } = req.body;
-      
-      const updateData: any = {};
-      
-      if (displayName !== undefined) updateData.displayName = displayName;
-      if (email !== undefined) updateData.email = email;
-      if (avatarUrl !== undefined) updateData.avatarUrl = avatarUrl;
-      if (notificationsEnabled !== undefined) updateData.notificationsEnabled = notificationsEnabled;
-      
-      // Hash PIN if provided
-      if (pinCode) {
-        if (!/^\d{6}$/.test(pinCode)) {
-          return res.status(400).json({ error: "PIN must be exactly 6 digits" });
-        }
-        updateData.pinCode = await bcrypt.hash(pinCode, 10);
-      }
-      
-      // Check if profile is now complete (has name, email, and PIN)
-      const currentCustomer = await storage.getCustomer(customerId);
-      const finalName = displayName !== undefined ? displayName : currentCustomer?.displayName;
-      const finalEmail = email !== undefined ? email : currentCustomer?.email;
-      const finalPin = pinCode || currentCustomer?.pinCode;
-      
-      if (finalName && finalEmail && finalPin) {
-        updateData.isProfileCompleted = true;
-      }
-      
-      const updated = await storage.updateCustomer(customerId, updateData);
-      
-      if (!updated) {
-        return res.status(404).json({ error: "Customer not found" });
-      }
-      
-      res.json({
-        id: updated.id,
-        phoneNumber: updated.phoneNumber,
-        displayName: updated.displayName,
-        avatarUrl: updated.avatarUrl,
-        email: updated.email,
-        isPhoneVerified: updated.isPhoneVerified,
-        isProfileCompleted: updated.isProfileCompleted,
-        notificationsEnabled: updated.notificationsEnabled,
-      });
-    } catch (error) {
-      console.error("Update customer profile error:", error);
-      res.status(500).json({ error: "Server error" });
-    }
-  });
-  
   // Upload profile photo
   const profilePhotoSchema = z.object({
     filename: z.string().min(1, "Filename is required"),
@@ -27743,15 +26309,6 @@ Please create a comprehensive help center article that would be useful for custo
   });
   
   // Customer logout
-  app.post("/api/customer/logout", (req, res) => {
-    req.session.destroy((err) => {
-      if (err) {
-        return res.status(500).json({ error: "Logout failed" });
-      }
-      res.json({ success: true });
-    });
-  });
-  
   // Get customer's store chats (inbox)
   app.get("/api/customer/store-chats", async (req, res) => {
     try {
@@ -28875,7 +27432,7 @@ Please create a comprehensive help center article that would be useful for custo
       res.setHeader("Content-Type", media.mimeType);
       res.setHeader("Content-Disposition", `inline; filename="${media.filename}"`);
       res.setHeader("Content-Length", fileBuffer.length);
-      res.setHeader("Cache-Control", "public, max-age=86400"); // Cache for 1 day
+      res.setHeader("Cache-Control", "private, no-store");
       res.send(fileBuffer);
     } catch (error) {
       console.error("Get session media error:", error);
@@ -29699,6 +28256,7 @@ Please create a comprehensive help center article that would be useful for custo
   });
 
   app.post("/api/merchant/boosters/initiate-payment", requireMerchant, async (req, res) => {
+    if (["12pay","qris","va","virtual_account","bank_transfer","payment_link","ewallet","credit_card"].includes(req.body?.paymentMethod)) return res.status(410).json({ error: "12Pay checkout is retired. Select PayPal or E2Pay.", code: "LEGACY_PROVIDER_RETIRED" });
     try {
       const merchantId = req.session!.merchantId!;
       const { boosterType, paymentMethod, bankCode } = req.body;
@@ -29894,12 +28452,7 @@ Please create a comprehensive help center article that would be useful for custo
       }
 
       if (paymentMethod === "bank_transfer") {
-        const BOOSTER_TRANSFER_BANKS = [
-          { code: 'BNI', name: 'Bank Negara Indonesia (BNI)', accountNumber: '0123456789', accountName: 'PT Chatvice Indonesia' },
-          { code: 'BRI', name: 'Bank Rakyat Indonesia (BRI)', accountNumber: '012345678901234', accountName: 'PT Chatvice Indonesia' },
-          { code: 'MANDIRI', name: 'Bank Mandiri', accountNumber: '1234567890123', accountName: 'PT Chatvice Indonesia' },
-          { code: 'BCA', name: 'Bank Central Asia (BCA)', accountNumber: '1234567890', accountName: 'PT Chatvice Indonesia' },
-        ];
+        const BOOSTER_TRANSFER_BANKS: Array<{ code: string; name: string; accountNumber: string; accountName: string }> = [];
         const bankInfo = BOOSTER_TRANSFER_BANKS.find(b => b.code === bankCode);
         if (!bankInfo) {
           return res.status(400).json({ error: "bankCode required for Bank Transfer. Supported: BNI, BRI, MANDIRI, BCA" });
@@ -30222,6 +28775,7 @@ Please create a comprehensive help center article that would be useful for custo
 
   // Payment initiation — creates real QRIS payment via 12Pay
   app.post("/api/merchant/addons/initiate-payment", requireMerchant, async (req, res) => {
+    if (["12pay","qris","va","virtual_account","bank_transfer","payment_link","ewallet","credit_card"].includes(req.body?.paymentMethod)) return res.status(410).json({ error: "12Pay checkout is retired. Select PayPal or E2Pay.", code: "LEGACY_PROVIDER_RETIRED" });
     try {
       const merchantId = req.session!.merchantId!;
       const { addonType, paymentMethod, bankCode } = req.body;
@@ -30373,12 +28927,7 @@ Please create a comprehensive help center article that would be useful for custo
       }
 
       if (paymentMethod === "bank_transfer") {
-        const ADDON_TRANSFER_BANKS = [
-          { code: 'BNI', name: 'Bank Negara Indonesia (BNI)', accountNumber: '0123456789', accountName: 'PT Chatvice Indonesia' },
-          { code: 'BRI', name: 'Bank Rakyat Indonesia (BRI)', accountNumber: '012345678901234', accountName: 'PT Chatvice Indonesia' },
-          { code: 'MANDIRI', name: 'Bank Mandiri', accountNumber: '1234567890123', accountName: 'PT Chatvice Indonesia' },
-          { code: 'BCA', name: 'Bank Central Asia (BCA)', accountNumber: '1234567890', accountName: 'PT Chatvice Indonesia' },
-        ];
+        const ADDON_TRANSFER_BANKS: Array<{ code: string; name: string; accountNumber: string; accountName: string }> = [];
         const bankInfo = ADDON_TRANSFER_BANKS.find(b => b.code === bankCode);
         if (!bankInfo) {
           return res.status(400).json({ error: "bankCode required for Bank Transfer. Supported: BNI, BRI, MANDIRI, BCA" });
@@ -30558,36 +29107,17 @@ Please create a comprehensive help center article that would be useful for custo
         return res.status(404).json({ error: "Transaction not found" });
       }
 
-      const gr = parseAddonGatewayFields(localTx.gatewayResponse);
+      const { transaction } = await pollLegacyMerchantPayment(transactionId, merchantId);
+      const gr = parseAddonGatewayFields(transaction.gatewayResponse);
       const addonType: string | null = gr.addonType ?? gr.addon_type ?? null;
       const txType: string = gr.type ?? "addon";
-
-      // If already confirmed locally (webhook may have fired)
-      if (localTx.status === "paid" || localTx.status === "settled") {
-        let isAddonActive = false;
-        if (addonType) {
-          const addonRecord = await storage.getMerchantAddon(merchantId, addonType);
-          isAddonActive = !!addonRecord?.isActive;
-        }
-        return res.json({ status: "PAID", addonType, txType, isAddonActive });
-      }
-
-      // Check gateway for real-time status
-      const statusResult = await checkPaymentStatus(transactionId);
-      if (!statusResult.success) {
-        return res.json({ status: localTx.status?.toUpperCase() ?? "PENDING", addonType, txType, isAddonActive: false });
-      }
-
-      const gatewayStatus: string = statusResult.data?.status ?? "PENDING";
-      const isPaid = gatewayStatus === "PAID" || gatewayStatus === "SETTLED";
-
+      const status = (transaction.status || 'pending').toUpperCase();
       let isAddonActive = false;
-      if (isPaid && addonType) {
+      if (addonType && ['PAID', 'SETTLED', 'COMPLETED'].includes(status)) {
         const addonRecord = await storage.getMerchantAddon(merchantId, addonType);
         isAddonActive = !!addonRecord?.isActive;
       }
-
-      return res.json({ status: gatewayStatus, addonType, txType, isAddonActive });
+      return res.json({ status, reconciliationPending: status === 'PAID_REVIEW', addonType, txType, isAddonActive });
     } catch (err) {
       console.error("[addon-payment-status] error:", err);
       res.status(500).json({ error: "Failed to check payment status" });
