@@ -251,7 +251,7 @@ try {
       });
     }
     let renewalCancelled=false;
-    await scenario(width, 'Renewal approval survives return before activation and cancellation clears it', 'billing', call => {
+    await scenario(width, 'Renewal approval survives return without offering unsupported cancellation', 'billing', call => {
       if (call.path === '/api/billing/status') return json({...renewalBilling,paypalSubscriptionId:null,paymentProvider:'qris'});
       if (call.path === '/api/payments/readiness') return json({paypal:{ready:true},e2pay:{ready:false},subscriptionsEnabled:true});
       if (call.path === '/api/paypal/subscription/status') return json({subscriptionId:'I-PENDING',status:renewalCancelled?'CANCELLED':'APPROVAL_PENDING',approveUrl:renewalCancelled?null:'https://www.paypal.com/webapps/billing/subscriptions?ba_token=SYNTHETIC',lastPaymentStatus:'pending'});
@@ -263,9 +263,20 @@ try {
       await expect(page.getByTestId('paypal-renewal-state')).toHaveText('Pending Approval');
       await page.reload();
       await expect(page.getByTestId('button-resume-paypal-renewal')).toBeVisible();
+      await expect(page.getByTestId('button-cancel-paypal-renewal')).toHaveCount(0);
+      assert.equal(calls.some(call=>call.method!=='GET'),false);
+    });
+    await scenario(width, 'Active renewal cancellation refreshes the authoritative state', 'billing', call => {
+      if (call.path === '/api/billing/status') return json({...renewalBilling,paypalSubscriptionId:renewalCancelled?null:'I-ACTIVE',paymentProvider:'paypal'});
+      if (call.path === '/api/payments/readiness') return json({paypal:{ready:true},e2pay:{ready:false},subscriptionsEnabled:true});
+      if (call.path === '/api/paypal/subscription/status') return json({subscriptionId:'I-ACTIVE',status:renewalCancelled?'CANCELLED':'ACTIVE',approveUrl:null,lastPaymentStatus:'succeeded'});
+      if (call.path === '/api/paypal/subscription/cancel') {renewalCancelled=true;return json({success:true});}
+      if (call.path === '/api/billing/pending-payment-details') return json({hasPendingPayment:false});
+      return legacyResponse(call);
+    }, async ({page,calls}) => {
+      await expect(page.getByTestId('paypal-renewal-state')).toHaveText('Active');
       await page.getByTestId('button-cancel-paypal-renewal').click();
       await expect(page.getByTestId('button-enable-paypal-renewal')).toBeEnabled();
-      await expect(page.getByTestId('button-resume-paypal-renewal')).toHaveCount(0);
       assert.deepEqual(calls.filter(call=>call.method!=='GET').map(call=>call.path),['/api/paypal/subscription/cancel']);
     });
 
@@ -489,8 +500,8 @@ try {
       assert.equal(await page.evaluate(() => window.__paymentResults.forms.length), 0);
     });
   }
-  assert.equal(passed, 38);
-  console.log(`PASS ${passed}/38 payment browser scenarios; desktop 1280px and mobile 390px; all provider/API responses synthetic.`);
+  assert.equal(passed, 40);
+  console.log(`PASS ${passed}/40 payment browser scenarios; desktop 1280px and mobile 390px; all provider/API responses synthetic.`);
 } finally {
   clearTimeout(timeout);
   await browser?.close();

@@ -450,6 +450,9 @@ test('renewal setup resumes its reservation after failure or reload, isolates sa
     const reservation=(await pool.query('SELECT intent_id FROM payment_subscription_reservations_v2 WHERE merchant_id=$1 AND mode=$2',[id,mode])).rows[0];assert.equal(setupBody.custom_id,reservation.intent_id);
     const pending=await request(app).get('/api/paypal/subscription/status').set('x-test-merchant',id);assert.equal(pending.body.status,'APPROVAL_PENDING');assert.equal(pending.body.approveUrl,approveUrl);
     assert.equal((await storage.getMerchant(id))!.paypalSubscriptionId,null,'Creating a setup must not mark renewal active');
+    const pendingCancel=await request(app).post('/api/paypal/subscription/cancel').set('x-test-merchant',id).set('origin','https://chatvice.test').send({});
+    assert.equal(pendingCancel.status,409);assert.equal(pendingCancel.body.code,'SUBSCRIPTION_APPROVAL_PENDING');assert.equal(cancelled,0,'Unapproved agreements must not call the unsupported PayPal cancel operation');
+    assert.equal(await count('payment_subscription_reservations_v2','merchant_id=$1 AND mode=$2',[id,mode]),1,'An existing approval link must retain its reservation');
     remoteStatus='ACTIVE';const active=await request(app).get('/api/paypal/subscription/status').set('x-test-merchant',id);assert.equal(active.body.status,'ACTIVE');assert.equal(active.body.approveUrl,null);
     const cancel=await request(app).post('/api/paypal/subscription/cancel').set('x-test-merchant',id).set('origin','https://chatvice.test').send({});assert.equal(cancel.status,200,JSON.stringify(cancel.body));assert.equal(cancelled,1);
     assert.equal(await count('payment_subscription_reservations_v2','merchant_id=$1 AND mode=$2',[id,mode]),0);
