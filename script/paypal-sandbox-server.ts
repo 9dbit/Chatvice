@@ -4,7 +4,6 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { readFile } from 'node:fs/promises';
 import express from 'express';
-import rateLimit from 'express-rate-limit';
 import pg from 'pg';
 
 import {sandboxAcceptanceConfig} from './paypal-sandbox-guard';
@@ -44,7 +43,11 @@ const authorized=(req:express.Request)=>{
   const bearer=req.get('authorization')?.replace(/^Bearer /,'');return validToken(cookie || bearer || '');
 };
 const requireQa:express.RequestHandler=(req,res,next)=>{if(!authorized(req))return void res.status(401).json({error:'QA access required'});req.session={merchantId} as any;next();};
-app.post('/qa/login',rateLimit({windowMs:15*60*1000,max:20}), (req,res)=>{
+// This single-replica acceptance host has a global, bounded login budget.
+let loginWindow=Date.now(),loginAttempts=0;
+app.post('/qa/login', (req,res)=>{
+  if(Date.now()-loginWindow>=15*60*1000){loginWindow=Date.now();loginAttempts=0;}
+  if(++loginAttempts>20)return void res.status(429).json({error:'QA login rate limit reached'});
   if(req.get('origin')!==base.origin || !validToken(String(req.body?.token || '')))return void res.status(401).json({error:'QA access denied'});
   res.cookie('__Host-chatvice-qa',accessToken,{httpOnly:true,secure:true,sameSite:'lax',path:'/',maxAge:4*3600000});res.json({ok:true});
 });
