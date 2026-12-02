@@ -1,4 +1,5 @@
 import { useLanguage } from "@/hooks/use-language";
+import LegacyPaymentReview, { needsLegacyPaymentReview } from "@/components/payments/LegacyPaymentReview";
 import { useState, useEffect, useRef } from "react";
 import { useLocation } from "wouter";
 import binanceLogo from "@assets/binance_nobg.png";
@@ -160,7 +161,7 @@ interface ActivePromotion {
   targetPlans: string[];
 }
 
-type PaymentStep = 'select_method' | 'bank_form' | 'loading' | 'qris' | 'va' | 'bank_transfer' | 'payment_link' | 'crypto' | 'success' | 'failed' | 'expired';
+type PaymentStep = 'select_method' | 'bank_form' | 'loading' | 'qris' | 'va' | 'bank_transfer' | 'payment_link' | 'crypto' | 'review' | 'success' | 'failed' | 'expired';
 
 // Cryptocurrency wallet addresses
 interface CryptoCoin {
@@ -405,6 +406,7 @@ export default function CheckoutPage() {
     transactionId: string;
     orderId: string;
     status: string;
+    reconciliationPending?: boolean;
     amount: number;
     paymentMethod: string;
     qrisImage?: string;
@@ -452,7 +454,9 @@ export default function CheckoutPage() {
 
   // Handle resume mode - set payment data from pending transaction
   useEffect(() => {
-    if (isResumeMode && resumeData && resumeData.status === 'PENDING') {
+    if (isResumeMode && needsLegacyPaymentReview(resumeData)) {
+      setPaymentStep('review');
+    } else if (isResumeMode && resumeData && resumeData.status === 'PENDING') {
       if (resumeData.paymentMethod === 'qris' && (resumeData.qrisImage || resumeData.qrisString)) {
         setQrisData({
           paymentMethod: 'qris',
@@ -503,7 +507,9 @@ export default function CheckoutPage() {
   useEffect(() => {
     if (!isResumeMode && billingStatus?.pendingTransaction?.transactionId && paymentStep === 'select_method') {
       const pending = billingStatus.pendingTransaction;
-      if (pending.status === 'PENDING') {
+      if (needsLegacyPaymentReview(pending)) {
+        setPaymentStep('review');
+      } else if (pending.status === 'PENDING') {
         if (pending.paymentMethod === 'qris' && (pending.qrisImage || pending.qrisString)) {
           setQrisData({
             paymentMethod: 'qris',
@@ -647,7 +653,13 @@ export default function CheckoutPage() {
         });
         if (response.ok) {
           const statusData = await response.json();
-          if (statusData.status === 'PAID') {
+          if (needsLegacyPaymentReview(statusData)) {
+            setPaymentStep('review');
+            if (pollingIntervalRef.current) clearInterval(pollingIntervalRef.current);
+            if (countdownIntervalRef.current) clearInterval(countdownIntervalRef.current);
+            queryClient.invalidateQueries({ queryKey: ["/api/billing/status"] });
+            queryClient.invalidateQueries({ queryKey: ["/api/billing/pending-payment-details"] });
+          } else if (statusData.status === 'PAID') {
             setPaymentStep('success');
             if (pollingIntervalRef.current) clearInterval(pollingIntervalRef.current);
             if (countdownIntervalRef.current) clearInterval(countdownIntervalRef.current);
@@ -3428,6 +3440,13 @@ export default function CheckoutPage() {
           )}
         </DialogContent>
       </Dialog>
+
+      {paymentStep === 'review' && (
+        <div className="space-y-3">
+          <LegacyPaymentReview transactionId={resumeTransactionId || qrisData?.transactionId || vaData?.transactionId || billingStatus?.pendingTransaction?.transactionId} />
+          <Button size="sm" variant="outline" onClick={() => navigate('/dashboard/billing')}>View billing</Button>
+        </div>
+      )}
 
       {paymentStep === 'success' && (
         <Card>

@@ -1,4 +1,5 @@
 import { useLanguage } from "@/hooks/use-language";
+import LegacyPaymentReview, { needsLegacyPaymentReview, legacyPaymentReviewMessage } from "@/components/payments/LegacyPaymentReview";
 import { useState, useEffect, useRef, useCallback } from "react";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { Link, useLocation } from "wouter";
@@ -20,7 +21,8 @@ import qrisLogo from "@assets/IMG_6802_1778414496751.jpeg";
 
 interface PendingPaymentDetails {
   hasPendingPayment: boolean;
-  reason?: 'failed' | 'expired' | 'cancelled';
+  reason?: string;
+  reconciliationPending?: boolean;
   transactionId?: string;
   orderId?: string;
   status?: string;
@@ -154,6 +156,11 @@ export default function BillingDetailsPage() {
     const prev = prevHasPendingPaymentRef.current;
     const current = pendingPaymentDetails?.hasPendingPayment;
     if (prev === true && current === false && pendingPaymentDetails?.reason) {
+      if (needsLegacyPaymentReview(pendingPaymentDetails)) {
+        toast({ title: "Payment received", description: legacyPaymentReviewMessage });
+        prevHasPendingPaymentRef.current = current;
+        return;
+      }
       const reasonMessages: Record<string, { title: string; description: string }> = {
         failed: {
           title: "Payment Failed",
@@ -168,14 +175,11 @@ export default function BillingDetailsPage() {
           description: "Your payment was cancelled. You can start a new payment whenever you're ready.",
         },
       };
-      const msg = reasonMessages[pendingPaymentDetails.reason] ?? {
-        title: "Payment Unsuccessful",
-        description: "Your payment did not go through. Please try again.",
-      };
-      toast({ title: msg.title, description: msg.description, variant: "destructive" });
+      const msg = reasonMessages[pendingPaymentDetails.reason];
+      if (msg) toast({ title: msg.title, description: msg.description, variant: "destructive" });
     }
     prevHasPendingPaymentRef.current = current;
-  }, [pendingPaymentDetails?.hasPendingPayment, pendingPaymentDetails?.reason, toast]);
+  }, [pendingPaymentDetails?.hasPendingPayment, pendingPaymentDetails?.reason, pendingPaymentDetails?.reconciliationPending, toast]);
 
   // Fetch custom plan invoices
   const { data: customInvoices = [], isLoading: isLoadingInvoices } = useQuery<CustomPlanInvoice[]>({
@@ -509,6 +513,8 @@ export default function BillingDetailsPage() {
           Manage your billing information and payment methods.
         </p>
       </div>
+
+      {needsLegacyPaymentReview(pendingPaymentDetails) && <LegacyPaymentReview transactionId={pendingPaymentDetails?.transactionId} />}
 
       {/* Awaiting Payment Section */}
       {isPendingPaymentLoading ? (

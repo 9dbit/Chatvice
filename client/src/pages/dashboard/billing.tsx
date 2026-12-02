@@ -1,5 +1,6 @@
 import PaymentRecovery from "@/components/payments/PaymentRecovery";
 import { useLanguage } from "@/hooks/use-language";
+import LegacyPaymentReview, { needsLegacyPaymentReview, legacyPaymentReviewMessage } from "@/components/payments/LegacyPaymentReview";
 import { useState, useEffect, useRef } from "react";
 import chatviceLogoImg from "@assets/Chatvice-02_1778420788538.png";
 import { useQuery, useMutation } from "@tanstack/react-query";
@@ -124,7 +125,8 @@ interface BillingTransaction {
 
 interface PendingPaymentDetails {
   hasPendingPayment: boolean;
-  reason?: 'failed' | 'expired' | 'cancelled';
+  reason?: string;
+  reconciliationPending?: boolean;
   transactionId?: string;
   orderId?: string;
   status?: string;
@@ -152,7 +154,8 @@ export default function BillingPage() {
   const [isAnnual, setIsAnnual] = useState(false);
   const [qrisPaymentOpen, setQrisPaymentOpen] = useState(false);
   const [selectedPlan, setSelectedPlan] = useState<any>(null);
-  const [paymentStep, setPaymentStep] = useState<'checkout' | 'loading' | 'qris' | 'checking' | 'success' | 'expired' | 'error'>('checkout');
+  const [paymentStep, setPaymentStep] = useState<'checkout' | 'loading' | 'qris' | 'checking' | 'review' | 'success' | 'expired' | 'error'>('checkout');
+  const [showLegacyPaymentReview, setShowLegacyPaymentReview] = useState(false);
   const [termsAccepted, setTermsAccepted] = useState(false);
   const [qrisData, setQrisData] = useState<QRISPaymentResponse | null>(null);
   const [timeRemaining, setTimeRemaining] = useState<number>(0);
@@ -201,6 +204,11 @@ export default function BillingPage() {
     const prev = prevHasPendingPaymentRef.current;
     const current = pendingPaymentDetails?.hasPendingPayment;
     if (prev === true && current === false && pendingPaymentDetails?.reason) {
+      if (needsLegacyPaymentReview(pendingPaymentDetails)) {
+        toast({ title: "Payment received", description: legacyPaymentReviewMessage });
+        prevHasPendingPaymentRef.current = current;
+        return;
+      }
       const reasonMessages: Record<string, { title: string; description: string }> = {
         failed: {
           title: "Payment Failed",
@@ -215,14 +223,11 @@ export default function BillingPage() {
           description: "Your payment was cancelled. You can start a new payment whenever you're ready.",
         },
       };
-      const msg = reasonMessages[pendingPaymentDetails.reason] ?? {
-        title: "Payment Unsuccessful",
-        description: "Your payment did not go through. Please try again.",
-      };
-      toast({ title: msg.title, description: msg.description, variant: "destructive" });
+      const msg = reasonMessages[pendingPaymentDetails.reason];
+      if (msg) toast({ title: msg.title, description: msg.description, variant: "destructive" });
     }
     prevHasPendingPaymentRef.current = current;
-  }, [pendingPaymentDetails?.hasPendingPayment, pendingPaymentDetails?.reason, toast]);
+  }, [pendingPaymentDetails?.hasPendingPayment, pendingPaymentDetails?.reason, pendingPaymentDetails?.reconciliationPending, toast]);
 
   // Fetch payment confirmation status (for crypto/bank transfer awaiting review)
   interface PaymentConfirmationStatus {
@@ -515,15 +520,15 @@ export default function BillingPage() {
             queryClient.invalidateQueries({ queryKey: ["/api/billing/status"] });
             queryClient.invalidateQueries({ queryKey: ["/api/merchant/me"] });
             queryClient.invalidateQueries({ queryKey: ["/api/agents"] });
+            queryClient.invalidateQueries({ queryKey: ["/api/billing/pending-payment-details"] });
             
-            setShowSuccessMessage(true);
+            const awaitingReview = needsLegacyPaymentReview(syncResult);
+            setShowLegacyPaymentReview(awaitingReview);
+            setShowSuccessMessage(false);
             toast({
-              title: t("dashboard.billing.subscriptionUpdated"),
-              description: syncResult.synced 
-                ? `Your plan has been upgraded to ${syncResult.planId}. Features are now unlocked.`
-                : "Your payment was successful. Please refresh if plan doesn't update immediately.",
+              title: awaitingReview ? "Payment received" : syncResult.synced ? "Payment recorded" : "Payment confirmation pending",
+              description: awaitingReview ? legacyPaymentReviewMessage : syncResult.message || "Check your billing history for the latest payment status.",
             });
-            setTimeout(() => setShowSuccessMessage(false), 10000);
           }
         } catch (err) {
           console.error("Billing sync error:", err);
@@ -819,7 +824,13 @@ export default function BillingPage() {
           });
           if (response.ok) {
             const statusData = await response.json();
-            if (statusData.status === 'PAID') {
+            if (needsLegacyPaymentReview(statusData)) {
+              setPaymentStep('review');
+              setShowLegacyPaymentReview(true);
+              if (pollingIntervalRef.current) clearInterval(pollingIntervalRef.current);
+              if (countdownIntervalRef.current) clearInterval(countdownIntervalRef.current);
+              queryClient.invalidateQueries({ queryKey: ["/api/billing/pending-payment-details"] });
+            } else if (statusData.status === 'PAID') {
               setPaymentStep('success');
               if (pollingIntervalRef.current) clearInterval(pollingIntervalRef.current);
               if (countdownIntervalRef.current) clearInterval(countdownIntervalRef.current);
@@ -1189,6 +1200,10 @@ export default function BillingPage() {
           {t("dashboard.billing.subtitle")}
         </p>
       </div>
+
+      {(showLegacyPaymentReview || needsLegacyPaymentReview(pendingPaymentDetails) || needsLegacyPaymentReview(billingStatus?.pendingTransaction)) && (
+        <LegacyPaymentReview transactionId={pendingPaymentDetails?.transactionId || billingStatus?.pendingTransaction?.transactionId} />
+      )}
 
       <AiSavingsCard />
 
@@ -3193,6 +3208,8 @@ export default function BillingPage() {
               </div>
             </div>
           )}
+
+          {paymentStep === 'review' && <LegacyPaymentReview transactionId={qrisData?.transactionId} />}
 
           {paymentStep === 'success' && (
             <div className="py-12 text-center space-y-4">

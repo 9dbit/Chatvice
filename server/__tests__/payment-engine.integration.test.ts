@@ -17,8 +17,9 @@ import { createIntent, bindOrder, getIntent, fulfilPayment, type PaymentIntent }
 import { validatePayPalOrder, validatePayPalCapture, captureOrRecoverPayPal, verifyPayPalWebhook } from '../payments/paypal';
 import { registerPaymentRoutes } from '../payments/routes';
 import { ownedSubscription } from '../payments/subscriptions';
-import { verifyLegacySignature, applyLegacyCoinTransition, reconcileLegacyNotification } from '../payments/legacy';
+import { verifyLegacySignature, applyLegacyCoinTransition, reconcileLegacyNotification, pollLegacyCoinOrder, pollLegacyMerchantPayment, expireLegacyMerchantPayment, clearClosedLegacyPendingPayment } from '../payments/legacy';
 import { createQRISPayment } from '../twelvePayClient';
+import { PaymentWebhookHandler } from '../twelvePayWebhook';
 import { deliverPaymentReceipt } from '../payments/receipts';
 
 const databaseUrl=process.env.PAYMENTS_TEST_DATABASE_URL;
@@ -164,6 +165,204 @@ test('historical 12Pay signatures stay pinned after gateway default changes; pai
   await Promise.all(Array.from({length:12},(_,n)=>applyLegacyCoinTransition('coin-test',n%3===0?'PAID':n%3===1?'FAILED':'EXPIRED','paid-reference','QRIS')));
   const row=(await pool.query("SELECT status,paid_at,credited_at FROM coin_orders WHERE id='coin-test'")).rows[0];assert.equal(row.status,'PAID_BUT_NOT_CREDITED');assert.ok(row.paid_at);assert.equal(row.credited_at,null);
 });
+
+async function legacyPollFixture(withMerchantTransaction=true) {
+  const merchantId=await merchant(),gatewayId=uid('legacy_gateway'),reference=uid('provider_ref'),orderId=uid('merchant_order'),coinId=uid('coin_poll'),transactionId=uid('legacy_tx');
+  await pool.query("INSERT INTO payment_gateways(id,name,is_default,environment,config) VALUES($1,'Historical 12Pay',false,'production',$2)",[gatewayId,JSON.stringify({clientKey:'synthetic-pinned-key',clientSecret:'synthetic-pinned-secret',apiBaseUrl:'https://api.12pay.id'})]);
+  await pool.query("INSERT INTO payment_legacy_gateway_bindings(external_order_id,gateway_id) VALUES($1,$2)",[orderId,gatewayId]);
+  await pool.query("INSERT INTO coin_orders(id,order_id,merchant_id,gateway_ref,amount,status) VALUES($1,$2,$3,$4,100000,'PENDING')",[coinId,orderId,merchantId,reference]);
+  if (withMerchantTransaction) await pool.query("INSERT INTO payment_transactions(id,merchant_id,gateway_id,external_id,amount,currency,status,plan_id,gateway_response) VALUES($1,$2,$3,$4,100000,'IDR','pending','starter',$5)",[transactionId,merchantId,gatewayId,reference,JSON.stringify({type:'subscription',planId:'starter'})]);
+  await pool.query('UPDATE merchants SET pending_transaction_id=$2 WHERE id=$1',[merchantId,reference]);
+  return {merchantId,gatewayId,reference,orderId,coinId,transactionId,coin:(await storage.getCoinOrderByOrderId(orderId))!};
+}
+
+test('legacy coin polling binds historical credentials and rejects mismatched references and amounts before recording payment',async()=>{
+  const fixture=await legacyPollFixture(false);
+  const replies=[
+    {identifier_id:'another-reference',amount:'100000',status:'PAID'},
+    {amount:'100000',status:'PAID'},
+    {identifier_id:fixture.reference,amount:'1',status:'PAID'},
+    {identifier_id:fixture.reference,amount:'100000tail',status:'PAID'},
+    {identifier_id:fixture.reference,amount:'100000.01',status:'PAID'},
+  ];
+  let calls=0;
+  try {
+    for (const reply of replies) {
+      globalThis.fetch=async(input,init)=>{
+        calls++;
+        assert.equal(String(input),`https://api.12pay.id/transaction/check-status?identifier_id=${fixture.reference}`);
+        assert.equal(new Headers(init?.headers).get('Client-key'),'synthetic-pinned-key');
+        assert.equal(init?.redirect,'error');
+        return json({status:200,data:reply});
+      };
+      const order=await pollLegacyCoinOrder(fixture.coin);
+      assert.equal(order.status,'PENDING');assert.equal(order.paidAt,null);assert.equal(order.creditedAt,null);
+    }
+    assert.equal(calls,replies.length);
+    globalThis.fetch=async()=>json({data:{identifier_id:fixture.reference,amount:'100000.00',status:'SETTLED',payment_code:'QRIS'}});
+    const paidOrder=await pollLegacyCoinOrder(fixture.coin);
+    assert.equal(paidOrder.status,'PAID_BUT_NOT_CREDITED');assert.ok(paidOrder.paidAt);assert.equal(paidOrder.creditedAt,null);
+    assert.equal(paidOrder.gatewayRef,fixture.reference);assert.equal(paidOrder.paymentType,'QRIS');
+    // A stale poll that started before the payment cannot demote the paid row.
+    globalThis.fetch=async()=>json({data:{identifier_id:fixture.reference,amount:'100000',status:'EXPIRED'}});
+    assert.equal((await pollLegacyCoinOrder(fixture.coin)).status,'PAID_BUT_NOT_CREDITED');
+    globalThis.fetch=forbidFetch;
+    assert.equal((await pollLegacyCoinOrder(paidOrder)).status,'PAID_BUT_NOT_CREDITED');
+  } finally { globalThis.fetch=forbidFetch; }
+});
+
+test('legacy coin polling returns a concurrent webhook result and never falls back to the current default gateway',async()=>{
+  const fixture=await legacyPollFixture(false);
+  try {
+    globalThis.fetch=async()=>{
+      await applyLegacyCoinTransition(fixture.coinId,'PAID',fixture.reference,'QRIS');
+      return json({data:{identifier_id:fixture.reference,amount:'100000',status:'FAILED'}});
+    };
+    const result=await pollLegacyCoinOrder(fixture.coin);
+    assert.equal(result.status,'PAID_BUT_NOT_CREDITED');assert.equal(result.creditedAt,null);
+    const unbound=uid('unbound_coin');
+    await pool.query("INSERT INTO coin_orders(id,order_id,merchant_id,gateway_ref,amount,status) VALUES($1,$1,$2,'different-provider-reference',100000,'PENDING')",[unbound,fixture.merchantId]);
+    let requests=0;globalThis.fetch=async()=>{requests++;throw new Error('Unbound order must not reach a provider');};
+    assert.equal((await pollLegacyCoinOrder((await storage.getCoinOrderByOrderId(unbound))!)).status,'PENDING');
+    assert.equal(requests,0);
+  } finally { globalThis.fetch=forbidFetch; }
+});
+
+test('merchant legacy polling verifies ownership, amount and reference and records review without activating subscriptions or add-ons',async()=>{
+  const fixture=await legacyPollFixture(),other=await merchant();
+  try {
+    let requests=0;
+    globalThis.fetch=async()=>{requests++;return json({data:{identifier_id:'wrong-reference',amount:'100000',status:'PAID'}});};
+    await assert.rejects(pollLegacyMerchantPayment(fixture.reference,other),expectCode('PAYMENT_NOT_FOUND'));assert.equal(requests,0);
+    let result=await pollLegacyMerchantPayment(fixture.reference,fixture.merchantId);
+    assert.equal(result.verified,false);assert.equal(result.transaction.status,'pending');
+    globalThis.fetch=async()=>json({data:{identifier_id:fixture.reference,amount:'1',status:'PAID'}});
+    result=await pollLegacyMerchantPayment(fixture.reference,fixture.merchantId);
+    assert.equal(result.verified,false);assert.equal(result.transaction.status,'pending');
+    globalThis.fetch=async(input,init)=>{
+      assert.equal(new Headers(init?.headers).get('Client-key'),'synthetic-pinned-key');
+      assert.equal(new URL(String(input)).searchParams.get('identifier_id'),fixture.reference);
+      return json({data:{identifier_id:fixture.reference,amount:'100000',status:'SETTLED'}});
+    };
+    result=await pollLegacyMerchantPayment(fixture.reference,fixture.merchantId);
+    assert.equal(result.verified,true);assert.equal(result.transaction.status,'paid_review');assert.ok(result.transaction.paidAt);
+    const saved=await storage.getMerchant(fixture.merchantId);
+    assert.equal(saved!.subscriptionPlanId,'free');assert.equal(saved!.currentPeriodEnd,null);assert.equal(saved!.extraConversationsBalance,0);
+    assert.equal(await count('merchant_addons','merchant_id=$1',[fixture.merchantId]),0);
+    const addon=await legacyPollFixture();
+    await pool.query('UPDATE payment_transactions SET gateway_response=$2 WHERE id=$1',[addon.transactionId,JSON.stringify({type:'addon',addonType:'appointment_scheduling'})]);
+    globalThis.fetch=async()=>json({data:{identifier_id:addon.reference,amount:'100000',status:'PAID'}});
+    assert.equal((await pollLegacyMerchantPayment(addon.reference,addon.merchantId)).transaction.status,'paid_review');
+    assert.equal(await count('merchant_addons','merchant_id=$1',[addon.merchantId]),0);
+    globalThis.fetch=forbidFetch;
+    assert.equal((await pollLegacyMerchantPayment(fixture.reference,fixture.merchantId)).transaction.status,'paid_review');
+    const usd=await legacyPollFixture();
+    await pool.query("UPDATE payment_transactions SET currency='USD' WHERE id=$1",[usd.transactionId]);
+    assert.equal((await pollLegacyMerchantPayment(usd.reference,usd.merchantId)).transaction.status,'pending');
+  } finally { globalThis.fetch=forbidFetch; }
+});
+
+test('legacy stale failures, local expiry and pending-pointer cleanup cannot erase a concurrent verified payment or a newer checkout',async()=>{
+  const fixture=await legacyPollFixture();
+  try {
+    globalThis.fetch=async()=>{
+      await reconcileLegacyNotification(fixture.transactionId,'PAID',100000,fixture.reference);
+      return json({data:{identifier_id:fixture.reference,amount:'100000',status:'EXPIRED'}});
+    };
+    assert.equal((await pollLegacyMerchantPayment(fixture.reference,fixture.merchantId)).transaction.status,'paid_review');
+    assert.equal((await expireLegacyMerchantPayment(fixture.reference,fixture.merchantId)).status,'paid_review');
+    await clearClosedLegacyPendingPayment(fixture.merchantId,fixture.reference);
+    assert.equal((await storage.getMerchant(fixture.merchantId))!.pendingTransactionId,fixture.reference);
+    const newer=uid('newer_checkout');
+    await pool.query('UPDATE merchants SET pending_transaction_id=$2 WHERE id=$1',[fixture.merchantId,newer]);
+    await clearClosedLegacyPendingPayment(fixture.merchantId,fixture.reference);
+    assert.equal((await storage.getMerchant(fixture.merchantId))!.pendingTransactionId,newer);
+
+    const cancelled=await legacyPollFixture();
+    await pool.query("UPDATE payment_transactions SET status='cancelled' WHERE id=$1",[cancelled.transactionId]);
+    globalThis.fetch=async()=>json({data:{identifier_id:cancelled.reference,amount:'100000',status:'PAID'}});
+    assert.equal((await pollLegacyMerchantPayment(cancelled.reference,cancelled.merchantId)).transaction.status,'paid_review');
+    const expired=await legacyPollFixture();
+    assert.equal((await expireLegacyMerchantPayment(expired.reference,expired.merchantId)).status,'expired');
+    await clearClosedLegacyPendingPayment(expired.merchantId,expired.reference);
+    assert.equal((await storage.getMerchant(expired.merchantId))!.pendingTransactionId,null);
+  } finally { globalThis.fetch=forbidFetch; }
+});
+
+test('legacy booster polling shares the atomic quota claim with callbacks and rejects malformed quota snapshots',async()=>{
+  const fixture=await legacyPollFixture();
+  const entitlement={boosterType:'conversations_2k',name:'Legacy quota',quotaField:'extraConversationsBalance',quotaAmount:2000,priceUsd:1} as tables.BoosterEntitlementSnapshot;
+  await pool.query('UPDATE payment_transactions SET gateway_response=$2 WHERE id=$1',[fixture.transactionId,JSON.stringify({type:'booster',snapshot:entitlement})]);
+  try {
+    globalThis.fetch=async()=>json({data:{identifier_id:fixture.reference,amount:'100000',status:'PAID'}});
+    await Promise.all([
+      ...Array.from({length:8},()=>pollLegacyMerchantPayment(fixture.reference,fixture.merchantId)),
+      storage.fulfillBoosterPaymentAtomic({paymentTransactionId:fixture.transactionId,merchantId:fixture.merchantId,entitlement,paidAt:new Date()}),
+    ]);
+    assert.equal((await storage.getMerchant(fixture.merchantId))!.extraConversationsBalance,2000);
+    assert.equal((await storage.getPaymentTransactionByExternalId(fixture.reference))!.status,'paid');
+    // Exercise a poll winning the claim, then a callback replay, independently
+    // of which writer happened to win the concurrent race above.
+    const polled=await legacyPollFixture();
+    await pool.query('UPDATE payment_transactions SET gateway_response=$2 WHERE id=$1',[polled.transactionId,JSON.stringify({type:'booster',snapshot:entitlement})]);
+    globalThis.fetch=async()=>json({data:{identifier_id:polled.reference,amount:'100000',status:'PAID'}});
+    assert.equal((await pollLegacyMerchantPayment(polled.reference,polled.merchantId)).transaction.status,'paid');
+    assert.equal(await storage.fulfillBoosterPaymentAtomic({paymentTransactionId:polled.transactionId,merchantId:polled.merchantId,entitlement,paidAt:new Date()}),'already_processed');
+    assert.equal((await storage.getMerchant(polled.merchantId))!.extraConversationsBalance,2000);
+    const raced=await legacyPollFixture();
+    await pool.query('UPDATE payment_transactions SET gateway_response=$2 WHERE id=$1',[raced.transactionId,JSON.stringify({type:'booster',snapshot:entitlement})]);
+    globalThis.fetch=async()=>{
+      await expireLegacyMerchantPayment(raced.reference,raced.merchantId);
+      return json({data:{identifier_id:raced.reference,amount:'100000',status:'PAID'}});
+    };
+    assert.equal((await pollLegacyMerchantPayment(raced.reference,raced.merchantId)).transaction.status,'paid_review');
+    assert.equal((await storage.getMerchant(raced.merchantId))!.extraConversationsBalance,0);
+    const invalid=await legacyPollFixture();
+    await pool.query('UPDATE payment_transactions SET gateway_response=$2 WHERE id=$1',[invalid.transactionId,JSON.stringify({type:'booster',snapshot:{...entitlement,quotaField:'__proto__'}})]);
+    globalThis.fetch=async()=>json({data:{identifier_id:invalid.reference,amount:'100000',status:'PAID'}});
+    assert.equal((await pollLegacyMerchantPayment(invalid.reference,invalid.merchantId)).transaction.status,'paid_review');
+    assert.equal((await storage.getMerchant(invalid.merchantId))!.extraConversationsBalance,0);
+  } finally { globalThis.fetch=forbidFetch; }
+});
+
+test('verified legacy booster callbacks retain paid funds when expiry wins the atomic claim and preserve completed replays',async()=>{
+  const fixture=await legacyPollFixture();
+  const entitlement={boosterType:'conversations_2k',name:'Legacy quota',quotaField:'extraConversationsBalance',quotaAmount:2000,priceUsd:1} as tables.BoosterEntitlementSnapshot;
+  const saved={type:'booster',boosterType:'conversations_2k',snapshot:entitlement};
+  await pool.query('UPDATE payment_transactions SET gateway_response=$2 WHERE id=$1',[fixture.transactionId,JSON.stringify(saved)]);
+  const callback=async(reference:string,merchantId:string)=>{
+    const payload={transaction_id:reference,external_id:reference,status:'PAID' as const,amount:100000,metadata:{type:'booster',boosterType:'conversations_2k',merchantId}};
+    const raw=Buffer.from(JSON.stringify(payload)),timestamp='2026-12-01T12:00:00Z',path='/api/payment/webhook';
+    const digest=createHash('sha256').update(raw).digest('base64');
+    const signature=createHmac('sha256','synthetic-pinned-secret').update(`Client-Key:synthetic-pinned-key\nRequest-Timestamp:${timestamp}\nRequest-Target:${path}\nDigest:${digest}`).digest('hex');
+    return PaymentWebhookHandler.processWebhook(payload,signature,timestamp,raw,path);
+  };
+  const originalFulfil=storage.fulfillBoosterPaymentAtomic;
+  let claims=0;
+  try {
+    storage.fulfillBoosterPaymentAtomic=async(params)=>{
+      claims++;
+      // Deterministic interleaving: the verified callback has read pending,
+      // but another request expires the row before its quota transaction.
+      if (params.paymentTransactionId===fixture.transactionId) await expireLegacyMerchantPayment(fixture.reference,fixture.merchantId);
+      return originalFulfil.call(storage,params);
+    };
+    const result=await callback(fixture.reference,fixture.merchantId);
+    assert.equal(result.success,true);assert.match(result.message,/confirmation pending/);
+    assert.equal((await storage.getPaymentTransactionByExternalId(fixture.reference))!.status,'paid_review');
+    assert.equal((await storage.getMerchant(fixture.merchantId))!.extraConversationsBalance,0);
+    assert.equal((await callback(fixture.reference,fixture.merchantId)).success,true);assert.equal(claims,1);
+
+    const credited=await legacyPollFixture();
+    await pool.query('UPDATE payment_transactions SET gateway_response=$2 WHERE id=$1',[credited.transactionId,JSON.stringify(saved)]);
+    await originalFulfil.call(storage,{paymentTransactionId:credited.transactionId,merchantId:credited.merchantId,entitlement,paidAt:new Date()});
+    const replay=await callback(credited.reference,credited.merchantId);
+    assert.equal(replay.success,true);assert.equal(replay.message,'Already processed');
+    assert.equal((await storage.getPaymentTransactionByExternalId(credited.reference))!.status,'paid');
+    assert.equal((await storage.getMerchant(credited.merchantId))!.extraConversationsBalance,2000);
+  } finally { storage.fulfillBoosterPaymentAtomic=originalFulfil; }
+});
+
 test('HTTP payment boundaries enforce authentication, same origin and ownership while exposing safe readiness',async()=>{
   assert.equal((await request(app).post('/api/paypal/order').send({})).status,401);
   const id=await merchant(),intent=await intentFor(id),other=await merchant();

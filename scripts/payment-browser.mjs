@@ -47,14 +47,22 @@ const fixture = `
   import { QueryClientProvider } from '@tanstack/react-query';
   import { queryClient } from './client/src/lib/queryClient';
   import { ThemeProvider } from './client/src/components/theme-provider';
+  import { LanguageProvider } from './client/src/hooks/use-language';
+  import { Toaster } from './client/src/components/ui/toaster';
   import PayPalButton from './client/src/components/PayPalButton';
   import E2PayButton from './client/src/components/payments/E2PayButton';
   import PaymentRecovery from './client/src/components/payments/PaymentRecovery';
   import PaymentProviderSettings from './client/src/components/payments/PaymentProviderSettings';
   import { ProductPopup } from './client/src/components/dashboard/marketplace-preview-section';
+  import BillingPage from './client/src/pages/dashboard/billing';
+  import BillingDetailsPage from './client/src/pages/dashboard/billing-details';
+  import CheckoutPage from './client/src/pages/dashboard/checkout';
   const choice = ${JSON.stringify(choice)};
   const component = new URLSearchParams(location.search).get('component');
   const views = {
+    billing: <BillingPage />,
+    billing_details: <BillingDetailsPage />,
+    checkout: <CheckoutPage />,
     paypal: <PayPalButton {...choice} amount="0.01" currency="IDR" intent="authorize"
       onSuccess={result => window.__paymentResults.success.push(result)}
       onError={error => window.__paymentResults.errors.push(String(error))} />,
@@ -68,9 +76,11 @@ const fixture = `
       onClose={() => { window.__paymentResults.closed = true; }} />
   };
   createRoot(document.getElementById('root')).render(
-    <ThemeProvider defaultTheme="light"><QueryClientProvider client={queryClient}>
+    <ThemeProvider defaultTheme="light"><LanguageProvider><QueryClientProvider client={queryClient}>
       <main className="mx-auto w-full max-w-2xl p-4">{views[component]}</main>
-    </QueryClientProvider></ThemeProvider>
+      <Toaster />
+      {['billing','billing_details'].includes(component) && <button type="button" onClick={() => queryClient.refetchQueries({queryKey:['/api/billing/pending-payment-details']})}>Refresh fixture payment</button>}
+    </QueryClientProvider></LanguageProvider></ThemeProvider>
   );
 `;
 let server;
@@ -100,13 +110,14 @@ function assertIdentity(calls, path, provider, expectedCount) {
   }
 }
 
-async function scenario(width, name, component, response, check) {
+async function scenario(width, name, component, response, check, params = {}) {
   const context = await browser.newContext({ viewport: { width, height: 900 }, serviceWorkers: 'block' });
   const calls = [];
   const sdkRequests = [];
   const unexpected = [];
   const pageErrors = [];
   await context.addInitScript(() => {
+    localStorage.setItem('merchantId', 'synthetic-merchant');
     window.__paymentResults = { success: [], errors: [], forms: [] };
     HTMLFormElement.prototype.submit = function () {
       window.__paymentResults.forms.push({
@@ -145,7 +156,7 @@ async function scenario(width, name, component, response, check) {
   page.setDefaultNavigationTimeout(12_000);
   page.on('pageerror', error => pageErrors.push(error.message));
   try {
-    await page.goto(`${origin}/?component=${component}`);
+    await page.goto(`${origin}/?${new URLSearchParams({component, ...params})}`);
     await check({ page, calls, sdkRequests });
     assert.equal(await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--primary').trim().length > 0), true, 'Real application CSS must load');
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), true, `Unexpected horizontal overflow at ${width}px`);
@@ -171,7 +182,10 @@ try {
   const css = await postcss([tailwindcss({ ...tailwind, content: [
     { raw: fixture, extension: 'tsx' }, resolve(root, 'client/src/components/PayPalButton.tsx'),
     resolve(root, 'client/src/components/payments/**/*.tsx'), resolve(root, 'client/src/components/ui/**/*.tsx'),
-    resolve(root, 'client/src/components/dashboard/marketplace-preview-section.tsx')
+    resolve(root, 'client/src/components/dashboard/marketplace-preview-section.tsx'),
+    resolve(root, 'client/src/pages/dashboard/billing.tsx'),
+    resolve(root, 'client/src/pages/dashboard/billing-details.tsx'),
+    resolve(root, 'client/src/pages/dashboard/checkout.tsx')
   ] }), autoprefixer()]).process(await readFile(resolve(root, 'client/src/index.css'), 'utf8'), { from: resolve(root, 'client/src/index.css') });
   await writeFile(join(directory, 'app.css'), css.css);
   const html = '<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="data:,"><link rel="stylesheet" href="/app.css"></head><body><div id="root"></div><script type="module" src="/app.js"></script></body></html>';
@@ -190,6 +204,76 @@ try {
   browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || chromium.executablePath(), headless: true, args: ['--no-sandbox', '--disable-dev-shm-usage'] });
 
   for (const width of [1280, 390]) {
+    const legacyTransaction = {
+      transactionId: 'SYNTHETIC-LEGACY-ORDER', orderId: 'SYNTHETIC-INVOICE', status: 'PENDING',
+      amount: 100000, amountFormatted: 'Rp 100.000', paymentMethod: 'qris', qrisString: 'SYNTHETIC-QR',
+      planId: 'starter', planName: 'Starter', billingInterval: 'monthly', expiryTime: new Date(Date.now() + 120_000).toISOString(),
+    };
+    const legacyResponse = call => {
+      const emptyLists = ['/api/subscription-plans','/api/promotions/active','/api/billing/transactions','/api/addon-configs',
+        '/api/merchant/addons','/api/merchant/custom-invoices','/api/merchant/custom-plan-requests','/api/payments/pending'];
+      if (emptyLists.includes(call.path)) return json([]);
+      if (call.path === '/api/billing/status') return json({planId:'free',planName:'Free',status:'active',billingInterval:'monthly',conversationsUsed:0,conversationsLimit:100,supervisorsLimit:1,hasActiveSubscription:true});
+      if (call.path === '/api/merchant/me' || call.path === '/api/merchant/synthetic-merchant') return json({id:'synthetic-merchant',companyName:'Synthetic merchant',email:'merchant@example.test'});
+      if (call.path === '/api/billing/payment-confirmation-status') return json({hasPendingConfirmation:false});
+      if (call.path === '/api/platform-settings') return json({});
+      if (call.path === '/api/payments/readiness') return json({paypal:{ready:false},e2pay:{ready:false},subscriptionsEnabled:false});
+      if (call.path === '/api/billing/ai-savings') return json({totalThisMonth:0,aiDeflected:0});
+      if (call.path === '/api/billing/gateway-status') return json({configured:false,availableMethods:[]});
+      if (call.path === '/api/exchange-rate') return json({rate:16000});
+    };
+
+    for (const component of ['billing', 'billing_details']) {
+      let reviewed = false;
+      await scenario(width, `${component}: verified payment replaces pending instructions without a failure/retry notice`, component, call => {
+        if (call.path === '/api/billing/pending-payment-details') return json(reviewed
+          ? {hasPendingPayment:false,reason:'paid_review',reconciliationPending:true}
+          : {hasPendingPayment:true,...legacyTransaction,status:'pending'});
+        return legacyResponse(call);
+      }, async ({ page, calls }) => {
+        await expect.poll(() => callsAt(calls, '/api/billing/pending-payment-details').length).toBe(1);
+        await expect(page.getByTestId('legacy-payment-review')).toHaveCount(0);
+        reviewed = true;
+        await page.getByRole('button', {name:'Refresh fixture payment',exact:true}).click();
+        await expect(page.getByTestId('legacy-payment-review')).toContainText('Please do not pay again for this purchase.');
+        await expect(page.getByText('Payment Unsuccessful', {exact:true})).toHaveCount(0);
+        await expect(page.getByText('Your payment did not go through. Please try again.', {exact:true})).toHaveCount(0);
+        await expect(page.getByTestId('button-cancel-pending-payment')).toHaveCount(0);
+        assert.equal(calls.some(call => call.method !== 'GET'), false, 'Status refresh must not create or cancel a payment');
+        await page.reload();
+        await expect(page.getByTestId('legacy-payment-review')).toContainText('Payment received');
+      });
+    }
+
+    await scenario(width, 'Checkout resume: verified payment remains in review past the old expiry', 'checkout', (call, calls) => {
+      if (call.path === '/api/billing/payment-status/SYNTHETIC-LEGACY-ORDER') return json(callsAt(calls, call.path).length === 1
+        ? {...legacyTransaction,expiryTime:new Date(Date.now()+5000).toISOString()}
+        : {...legacyTransaction,status:'PAID_REVIEW',reconciliationPending:true});
+      if (call.path === '/api/billing/pending-payment-details') return json({hasPendingPayment:false,reason:'paid_review',reconciliationPending:true});
+      return legacyResponse(call);
+    }, async ({ page, calls }) => {
+      await expect(page.getByTestId('legacy-payment-review')).toContainText('Please do not pay again for this purchase.');
+      const pollCount = callsAt(calls, '/api/billing/payment-status/SYNTHETIC-LEGACY-ORDER').length;
+      await page.waitForTimeout(5500);
+      await expect(page.getByTestId('legacy-payment-review')).toBeVisible();
+      await expect(page.getByRole('button', {name:/Try Again|Create New Transaction/})).toHaveCount(0);
+      await expect(page.getByText('Payment Expired', {exact:true})).toHaveCount(0);
+      assert.equal(callsAt(calls, '/api/billing/payment-status/SYNTHETIC-LEGACY-ORDER').length,pollCount,'Review must stop payment polling');
+      assert.equal(calls.some(call => call.method !== 'GET'),false,'Resume must not create another payment');
+    }, {resume:'SYNTHETIC-LEGACY-ORDER'});
+
+    await scenario(width, 'Billing return: a review response does not claim subscription activation', 'billing', call => {
+      if (call.path === '/api/billing/sync') return json({synced:false,status:'paid_review',reconciliationPending:true,message:'Payment received; entitlement confirmation is pending'});
+      if (call.path === '/api/billing/pending-payment-details') return json({hasPendingPayment:false,reason:'paid_review',reconciliationPending:true});
+      return legacyResponse(call);
+    }, async ({ page, calls }) => {
+      await expect(page.getByTestId('legacy-payment-review')).toContainText('Payment received');
+      await expect.poll(() => callsAt(calls,'/api/billing/sync').length).toBe(1);
+      await expect(page.getByText('Subscription activated!',{exact:true})).toHaveCount(0);
+      await expect(page.getByText(/plan has been upgraded|payment was successful/i)).toHaveCount(0);
+      assert.deepEqual(calls.filter(call=>call.method==='POST').map(call=>call.path),['/api/billing/sync']);
+    }, {success:'true'});
+
     await scenario(width, 'PayPal disabled: no SDK or order', 'paypal', call => {
       if (call.path === '/api/paypal/setup') return json({ error: 'PayPal is disabled pending configuration' }, 503);
     }, async ({ page, calls, sdkRequests }) => {
@@ -359,8 +443,8 @@ try {
       assert.equal(await page.evaluate(() => window.__paymentResults.forms.length), 0);
     });
   }
-  assert.equal(passed, 20);
-  console.log(`PASS ${passed}/20 payment browser scenarios; desktop 1280px and mobile 390px; all provider/API responses synthetic.`);
+  assert.equal(passed, 28);
+  console.log(`PASS ${passed}/28 payment browser scenarios; desktop 1280px and mobile 390px; all provider/API responses synthetic.`);
 } finally {
   clearTimeout(timeout);
   await browser?.close();
