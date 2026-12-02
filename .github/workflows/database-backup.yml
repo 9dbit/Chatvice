@@ -1,0 +1,57 @@
+name: Database backup runner
+
+on:
+  pull_request:
+    paths:
+      - 'Dockerfile.db-backup'
+      - 'config/db-backup-runtime/**'
+      - 'script/database-backup*'
+      - '.github/workflows/database-backup.yml'
+  push:
+    branches: ['feat/chatvice-logical-backup-*']
+    paths:
+      - 'Dockerfile.db-backup'
+      - 'config/db-backup-runtime/**'
+      - 'script/database-backup*'
+      - '.github/workflows/database-backup.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  synthetic-backup-and-restore:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:18-bookworm
+        env:
+          POSTGRES_USER: backup_fixture
+          POSTGRES_PASSWORD: synthetic_fixture_password
+          POSTGRES_DB: backup_runner_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U backup_fixture -d backup_runner_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the actual isolated backup image
+        run: docker build --file Dockerfile.db-backup --tag chatvice-db-backup:test .
+      - name: Test native dump, authenticated backup, conditional HTTPS storage and full restore
+        run: >-
+          docker run --rm --network host --entrypoint node
+          --volume "$PWD/script/database-backup.test.mjs:/app/script/database-backup.test.mjs:ro"
+          --env BACKUP_REQUIRE_INTEGRATION=true
+          --env BACKUP_TEST_DATABASE_URL=postgresql://backup_fixture:synthetic_fixture_password@127.0.0.1:5432/backup_runner_test
+          chatvice-db-backup:test --test script/database-backup.test.mjs
+      - name: Confirm the runtime refuses an unconfigured backup
+        shell: bash
+        run: |
+          if docker run --rm chatvice-db-backup:test > runtime-result.json 2>&1; then
+            echo 'Unconfigured backup unexpectedly succeeded'
+            exit 1
+          fi
+          node -e 'const fs=require("fs"); const result=JSON.parse(fs.readFileSync("runtime-result.json","utf8")); if(result.code!=="BACKUP_OPERATION_REQUIRED") process.exit(1)'
