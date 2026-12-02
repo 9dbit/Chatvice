@@ -1,0 +1,571 @@
+diff --git a/server/routes.ts b/server/routes.ts
+index bd5ded41..1be33e8c 100644
+--- a/server/routes.ts
++++ b/server/routes.ts
+@@ -42,9 +42,9 @@ import { capKnowledgeChunks, capSystemPrompt, AI_LIMITS, getFaqCache, setFaqCach
+ import { getAvailableSlots, bookSlot, getUpcomingAppointments } from "./appointment-engine";
+ import { extractFAQContent, syncKnowledgeFromUrl, fetchWebContent } from "./crawler";
+ import { parseFile, fetchGoogleDoc, fetchGoogleSheet } from "./fileParser";
+-import { createQRISPayment, createVAPayment, createBankTransferPayment, createPaymentLinkPayment, checkPaymentStatus, isTwelvePayConfigured, convertToIDR, formatIDR } from "./twelvePayClient";
++import { createQRISPayment, createVAPayment, createBankTransferPayment, createPaymentLinkPayment, isTwelvePayConfigured, convertToIDR, formatIDR } from "./twelvePayClient";
+ import { registerPaymentRoutes, paymentAvailability } from "./payments/routes";
+-import { applyLegacyCoinTransition } from "./payments/legacy";
++import { applyLegacyCoinTransition, pollLegacyCoinOrder, pollLegacyMerchantPayment, expireLegacyMerchantPayment, clearClosedLegacyPendingPayment } from "./payments/legacy";
+ import { sendVerificationEmail, sendPasswordResetEmail, getUncachableResendClient, sendMerchantAuthNotification, sendEmailChangeOtp, sendQuota80Email, sendQuota100Email, sendSubscriptionExpiringEmail, sendAdminCryptoProofEmail } from "./resendClient";
+ import { subscriptionPlans, type SubscriptionPlanId, type Merchant, type GatewayStats, cryptoPaymentConfirmations, bankTransferConfirmations, customPlanRequests, type InsertCustomPlanRequest } from "@shared/schema";
+ import { staticBlogMetaMap } from "@shared/static-blog-meta";
+@@ -10911,46 +10911,22 @@ Rules:
+       const shouldRefresh = req.query.refresh === 'true';
+       
+       if (merchant.pendingTransactionId) {
+-        // Try to get plan name from local transaction record
+-        let transactionPlanName = '';
+-        try {
+-          const localTx = await storage.getPaymentTransactionByExternalId(merchant.pendingTransactionId);
+-          if (localTx?.planName) {
+-            transactionPlanName = localTx.planName;
++        let localTransaction = await storage.getPaymentTransactionByExternalId(merchant.pendingTransactionId);
++        if (localTransaction?.merchantId === merchant.id) {
++          if (shouldRefresh) {
++            const result = await pollLegacyMerchantPayment(merchant.pendingTransactionId, merchant.id);
++            localTransaction = result.transaction;
+           }
+-        } catch (err) {
+-          console.error("Error fetching local transaction:", err);
+-        }
+-        
+-        if (shouldRefresh) {
+-          try {
+-            const statusResult = await checkPaymentStatus(merchant.pendingTransactionId);
+-            if (statusResult.success && statusResult.data) {
+-              const pd = statusResult.data;
+-              pendingTransaction = {
+-                transactionId: merchant.pendingTransactionId,
+-                status: pd.status || 'PENDING',
+-                amount: pd.amount || 0,
+-                amountFormatted: `Rp ${(pd.amount || 0).toLocaleString('id-ID')}`,
+-                expiryTime: pd.expiryTime,
+-                paymentMethod: pd.paymentMethod || 'qris',
+-                orderId: pd.orderId,
+-                planName: transactionPlanName,
+-              };
+-            }
+-          } catch (err) {
+-            console.error("Error checking pending transaction:", err);
+-            pendingTransaction = {
+-              transactionId: merchant.pendingTransactionId,
+-              status: 'PENDING',
+-              planName: transactionPlanName,
+-            };
+-          }
+-        } else {
+           pendingTransaction = {
+             transactionId: merchant.pendingTransactionId,
+-            status: 'PENDING',
+-            planName: transactionPlanName,
++            status: (localTransaction.status || 'pending').toUpperCase(),
++            reconciliationPending: localTransaction.status === 'paid_review',
++            amount: localTransaction.amount,
++            amountFormatted: `Rp ${localTransaction.amount.toLocaleString('id-ID')}`,
++            expiryTime: localTransaction.expiresAt?.toISOString(),
++            paymentMethod: localTransaction.paymentMethod || 'qris',
++            orderId: localTransaction.externalId,
++            planName: localTransaction.planName,
+           };
+         }
+       }
+@@ -11053,62 +11029,25 @@ Rules:
+         return res.json({ hasPendingPayment: false });
+       }
+       
+-      // Get local transaction data with all payment details
+-      const localTransaction = await storage.getPaymentTransactionByExternalId(merchant.pendingTransactionId);
+-      
+-      if (!localTransaction) {
+-        // Clear stale pending transaction
+-        await storage.updateMerchantSubscription(merchant.id, {
+-          pendingTransactionId: null,
+-        });
++      let localTransaction = await storage.getPaymentTransactionByExternalId(merchant.pendingTransactionId);
++      if (!localTransaction || localTransaction.merchantId !== merchant.id) {
++        await clearClosedLegacyPendingPayment(merchant.id, merchant.pendingTransactionId);
+         return res.json({ hasPendingPayment: false });
+       }
+-      
+-      // --- Real-time gateway sync (Task #349) ---
+-      // Actively fetch the authoritative status from the 12Pay gateway on every
+-      // poll so that failed/expired/cancelled payments are cleared immediately
+-      // without waiting for a webhook or the next DB-expiry check.
+-      // The call is attempted unconditionally so that DB-configured gateways
+-      // (where env vars are absent) are covered; errors are caught and are
+-      // non-fatal so payment instructions remain visible when the gateway is
+-      // temporarily unreachable.
+-      try {
+-        const gatewayResult = await checkPaymentStatus(merchant.pendingTransactionId);
+-        if (gatewayResult.success && gatewayResult.data) {
+-          const gwStatus = gatewayResult.data.status.toUpperCase();
+-          const GATEWAY_TERMINAL = ['FAILED', 'EXPIRED', 'CANCELLED'];
+-          if (GATEWAY_TERMINAL.includes(gwStatus)) {
+-            const dbStatus = gwStatus.toLowerCase() as 'failed' | 'expired' | 'cancelled';
+-            await storage.updatePaymentTransaction(localTransaction.id, { status: dbStatus });
+-            await storage.updateMerchantSubscription(merchant.id, {
+-              pendingTransactionId: null,
+-            });
+-            console.log(
+-              `[pending-payment] Cleared pending txn ${localTransaction.id} — gateway reported '${gwStatus}'`
+-            );
+-            return res.json({ hasPendingPayment: false, reason: dbStatus });
+-          }
+-        }
+-      } catch (gatewayErr: any) {
+-        // Non-fatal — fall through to local checks so the UI keeps showing
+-        // payment instructions even when the gateway is temporarily unreachable.
+-        console.warn('[pending-payment] Gateway status check failed, using local state:', gatewayErr.message);
+-      }
+-
+-      // Auto-expire rows whose gateway already rejected the payment, regardless
+-      // of whether the DB expiresAt timestamp has been reached yet.  This
+-      // covers user cancellations on the gateway side and pre-#340 rows that
+-      // stored an expiresAt 7 hours too far ahead.
+-      const TERMINAL_STATUSES = ['failed', 'expired', 'cancelled'];
+-      const localStatus = String(localTransaction.status || '').toLowerCase();
+-      if (TERMINAL_STATUSES.includes(localStatus)) {
+-        await storage.updateMerchantSubscription(merchant.id, {
+-          pendingTransactionId: null,
++
++      // The shared poll verifies ownership, historical credentials, reference
++      // and amount, then returns persisted state after any concurrent callback.
++      const result = await pollLegacyMerchantPayment(merchant.pendingTransactionId, merchant.id);
++      localTransaction = result.transaction;
++      const localStatus = String(localTransaction.status || 'pending').toLowerCase();
++      if (localStatus !== 'pending') {
++        await clearClosedLegacyPendingPayment(merchant.id, merchant.pendingTransactionId);
++        return res.json({
++          hasPendingPayment: false,
++          transactionId: merchant.pendingTransactionId,
++          reason: localStatus,
++          reconciliationPending: localStatus === 'paid_review',
+         });
+-        console.log(
+-          `[pending-payment] Cleared pending txn ${localTransaction.id} — local status is '${localTransaction.status}'`
+-        );
+-        return res.json({ hasPendingPayment: false, reason: localStatus as 'failed' | 'expired' | 'cancelled' });
+       }
+ 
+       // Legacy-row correction: before Task #340 the 12Pay WIB expiry string was
+@@ -11139,14 +11078,18 @@ Rules:
+         }
+       }
+ 
+-      // Check if expired
+-      if (effectiveExpiresAt && effectiveExpiresAt < new Date()) {
+-        // Clear expired pending transaction
+-        await storage.updateMerchantSubscription(merchant.id, {
+-          pendingTransactionId: null,
++      // Expiry is conditional on still being pending. A verified callback
++      // arriving during this request must retain its paid/review state.
++      if (effectiveExpiresAt && effectiveExpiresAt < new Date() && (!localTransaction.currency || localTransaction.currency === 'IDR')) {
++        localTransaction = await expireLegacyMerchantPayment(merchant.pendingTransactionId, merchant.id);
++        await clearClosedLegacyPendingPayment(merchant.id, merchant.pendingTransactionId);
++        const status = localTransaction.status || 'pending';
++        if (status !== 'pending') return res.json({
++          hasPendingPayment: false,
++          transactionId: merchant.pendingTransactionId,
++          reason: status,
++          reconciliationPending: status === 'paid_review',
+         });
+-        await storage.updatePaymentTransaction(localTransaction.id, { status: 'expired' });
+-        return res.json({ hasPendingPayment: false, reason: 'expired' });
+       }
+       
+       // Extract payment details from gatewayResponse
+@@ -13008,130 +12951,33 @@ Rules:
+   app.get("/api/billing/payment-status/:transactionId", requireMerchant, async (req, res) => {
+     try {
+       const { transactionId } = req.params;
+-      const merchant = await storage.getMerchant(req.session.merchantId!);
+-      
+-      if (!merchant) {
+-        return res.status(404).json({ error: "Merchant not found" });
+-      }
+-      
+-      if (merchant.pendingTransactionId !== transactionId) {
+-        return res.status(400).json({ error: "Transaction not found or does not belong to this merchant" });
+-      }
+-      
+-      // First, try to get local transaction data as backup
+-      let localTransaction = null;
+-      try {
+-        localTransaction = await storage.getPaymentTransactionByExternalId(transactionId);
+-      } catch (localErr) {
+-        console.warn("Could not fetch local transaction:", localErr);
+-      }
+-      
+-      // Try to check status from gateway
+-      const statusResult = await checkPaymentStatus(transactionId);
+-      
+-      if (!statusResult.success) {
+-        // Gateway failed - use local data if available
+-        console.warn("Gateway status check failed, using local data:", statusResult.error);
+-        
+-        if (localTransaction) {
+-          // Extract payment details from gatewayResponse if available
+-          const gatewayResponse = localTransaction.gatewayResponse as Record<string, any> || {};
+-          
+-          // Return data from local database
+-          return res.json({
+-            status: localTransaction.status || 'PENDING',
+-            paidAt: localTransaction.paidAt,
+-            transactionId: transactionId,
+-            orderId: localTransaction.invoiceNumber,
+-            amount: localTransaction.amount,
+-            amountFormatted: `Rp ${localTransaction.amount.toLocaleString('id-ID')}`,
+-            paymentMethod: localTransaction.paymentMethod || 'qris',
+-            planId: localTransaction.planId,
+-            planName: localTransaction.planName,
+-            billingInterval: localTransaction.subscriptionMonths === 12 ? 'annual' : 'monthly',
+-            qrisString: gatewayResponse.qrisString || gatewayResponse.qris_string,
+-            qrisUrl: localTransaction.qrisUrl,
+-            vaNumber: gatewayResponse.vaNumber || gatewayResponse.va_number,
+-            bankCode: gatewayResponse.bankCode || gatewayResponse.bank_code,
+-            expiryTime: localTransaction.expiresAt?.toISOString(),
+-            fromLocalDb: true,
+-            gatewayError: statusResult.error,
+-          });
+-        }
+-        
+-        // No local data and gateway failed - return error
+-        return res.status(500).json({ error: statusResult.error || "Failed to check status" });
+-      }
+-      
+-      // Gateway returned data - activate subscription if PAID/SETTLED but not yet activated (safety net)
+-      const isPaidOrSettled = statusResult.data?.status === 'PAID' || statusResult.data?.status === 'SETTLED';
+-      if (isPaidOrSettled && localTransaction && localTransaction.status === 'pending') {
+-        try {
+-          const gr = localTransaction.gatewayResponse as Record<string, any> || {};
+-          const txPlanId = localTransaction.planId || gr.planId;
+-          const txMerchantId = localTransaction.merchantId || gr.merchantId;
+-          const txBillingInterval = localTransaction.subscriptionMonths === 12 ? 'annual' : (gr.billingInterval || 'monthly');
+-          const txIsDowngrade = gr.isDowngrade === 'true';
+-          const txScheduledDate = gr.scheduledActivationDate ? new Date(gr.scheduledActivationDate) : null;
+-
+-          const txType = gr.type || 'plan';
+-
+-          if (txType === 'addon' && gr.addonType && txMerchantId) {
+-            // Addon safety-net: activate addon if not yet active
+-            const addonRecord = await storage.getMerchantAddon(txMerchantId, gr.addonType);
+-            const isOnTrial = addonRecord?.trialEndsAt && new Date(addonRecord.trialEndsAt) > new Date();
+-            if (!addonRecord?.isActive || isOnTrial) {
+-              if (addonRecord) {
+-                await storage.updateMerchantAddon(addonRecord.id, { isActive: true, trialEndsAt: null });
+-              } else {
+-                const addonId = "mat_" + crypto.randomBytes(8).toString("hex");
+-                await storage.createMerchantAddon({ id: addonId, merchantId: txMerchantId, addonType: gr.addonType, isActive: true, calendarToken: null });
+-              }
+-              await storage.updatePaymentTransaction(localTransaction.id, { status: 'paid', paidAt: new Date() });
+-              console.log(`[payment-status] Safety-net addon activation: merchant=${txMerchantId} addon=${gr.addonType}`);
+-            }
+-          } else if (txPlanId && txMerchantId) {
+-            const currentMerchant = await storage.getMerchant(txMerchantId);
+-            // Only activate if subscription isn't already active with a future period end
+-            const alreadyActive = currentMerchant?.subscriptionPlanId === txPlanId
+-              && currentMerchant?.subscriptionStatus === 'active'
+-              && currentMerchant?.currentPeriodEnd
+-              && new Date(currentMerchant.currentPeriodEnd) > new Date();
+-
+-            if (!alreadyActive) {
+-              const { PaymentWebhookHandler } = await import('./twelvePayWebhook');
+-              if (txIsDowngrade && txScheduledDate && new Date() < txScheduledDate) {
+-                await PaymentWebhookHandler.scheduleSubscriptionDowngrade(txMerchantId, txPlanId, txBillingInterval, localTransaction.id, txScheduledDate);
+-              } else {
+-                await PaymentWebhookHandler.activateSubscription(txMerchantId, txPlanId, txBillingInterval, localTransaction.id);
+-              }
+-              await storage.updatePaymentTransaction(localTransaction.id, { status: 'paid', paidAt: new Date() });
+-              console.log(`[payment-status] Safety-net activation for merchant ${txMerchantId} plan ${txPlanId}`);
+-            }
+-          }
+-        } catch (activationErr) {
+-          console.error('[payment-status] Safety-net activation error:', activationErr);
+-        }
++      const merchantId = req.session.merchantId!;
++      const stored = await storage.getPaymentTransactionByExternalId(transactionId);
++      if (!stored || stored.merchantId !== merchantId) {
++        return res.status(404).json({ error: "Transaction not found" });
+       }
+ 
+-      // Merge with local data if available
+-      const gatewayResponse = localTransaction?.gatewayResponse as Record<string, any> || {};
++      const { transaction, error } = await pollLegacyMerchantPayment(transactionId, merchantId);
++      const gatewayResponse = transaction.gatewayResponse as Record<string, any> || {};
+       res.json({
+-        status: statusResult.data?.status || 'PENDING',
+-        paidAt: statusResult.data?.paidAt,
+-        transactionId: statusResult.data?.transactionId || transactionId,
+-        orderId: statusResult.data?.orderId,
+-        amount: statusResult.data?.amount || localTransaction?.amount,
+-        amountFormatted: statusResult.data?.amount ? `Rp ${statusResult.data.amount.toLocaleString('id-ID')}` : localTransaction?.amount ? `Rp ${localTransaction.amount.toLocaleString('id-ID')}` : undefined,
+-        paymentMethod: statusResult.data?.paymentMethod || localTransaction?.paymentMethod,
+-        planId: localTransaction?.planId,
+-        planName: localTransaction?.planName,
+-        billingInterval: localTransaction?.subscriptionMonths === 12 ? 'annual' : 'monthly',
++        status: (transaction.status || 'pending').toUpperCase(),
++        reconciliationPending: transaction.status === 'paid_review',
++        paidAt: transaction.paidAt,
++        transactionId,
++        orderId: transaction.invoiceNumber || transaction.externalId,
++        amount: transaction.amount,
++        amountFormatted: `Rp ${transaction.amount.toLocaleString('id-ID')}`,
++        paymentMethod: transaction.paymentMethod || 'qris',
++        planId: transaction.planId,
++        planName: transaction.planName,
++        billingInterval: transaction.subscriptionMonths === 12 ? 'annual' : 'monthly',
+         qrisString: gatewayResponse.qrisString || gatewayResponse.qris_string,
+-        qrisUrl: localTransaction?.qrisUrl,
++        qrisUrl: transaction.qrisUrl,
+         vaNumber: gatewayResponse.vaNumber || gatewayResponse.va_number,
+         bankCode: gatewayResponse.bankCode || gatewayResponse.bank_code,
+-        expiryTime: localTransaction?.expiresAt?.toISOString(),
++        expiryTime: transaction.expiresAt?.toISOString(),
++        fromLocalDb: true,
++        gatewayError: error,
+       });
+     } catch (error: any) {
+       console.error("Payment status check error:", error);
+@@ -13144,28 +12990,21 @@ Rules:
+     try {
+       const { transactionId } = req.params;
+       const merchantId = req.session.merchantId!;
+-
+-      const localTx = await storage.getPaymentTransactionByExternalId(transactionId);
+-
+-      // Ownership check: ensure the transaction belongs to this merchant
+-      if (!localTx || localTx.merchantId !== merchantId) {
++      const stored = await storage.getPaymentTransactionByExternalId(transactionId);
++      if (!stored || stored.merchantId !== merchantId) {
+         return res.status(404).json({ error: "Transaction not found" });
+       }
+ 
+-      const gatewayStatus = await checkPaymentStatus(transactionId);
+-
+-      const status = (gatewayStatus.success && gatewayStatus.data?.status)
+-        ? gatewayStatus.data.status
+-        : (localTx.status?.toUpperCase() || "PENDING");
+-
+-      const gr = localTx.gatewayResponse as Record<string, any> || {};
++      const { transaction } = await pollLegacyMerchantPayment(transactionId, merchantId);
++      const gr = transaction.gatewayResponse as Record<string, any> || {};
+       return res.json({
+-        status,
++        status: (transaction.status || 'pending').toUpperCase(),
++        reconciliationPending: transaction.status === 'paid_review',
+         transactionId,
+         addonType: gr.addonType || null,
+         type: gr.type || "subscription",
+-        amount: localTx.amount,
+-        paidAt: gatewayStatus.data?.paidAt || localTx.paidAt,
++        amount: transaction.amount,
++        paidAt: transaction.paidAt,
+       });
+     } catch (err: any) {
+       console.error("check-payment error:", err);
+@@ -13259,66 +13098,19 @@ Rules:
+         return res.json({ synced: false, message: "No pending transaction" });
+       }
+       
+-      const statusResult = await checkPaymentStatus(merchant.pendingTransactionId);
+-      
+-      if (!statusResult.success) {
+-        return res.json({ synced: false, message: "Failed to check payment status" });
+-      }
+-      
+-      if (statusResult.data?.status === 'PAID' || statusResult.data?.status === 'SETTLED') {
+-        // Get plan info from local transaction DB record (not from orderId which is now a short numeric ID)
+-        const localTx = await storage.getPaymentTransactionByExternalId(merchant.pendingTransactionId);
+-        const gr = (localTx?.gatewayResponse as Record<string, any>) || {};
+-        const planId = (localTx?.planId || gr.planId || '') as SubscriptionPlanId;
+-        const billingInterval = gr.billingInterval || (localTx?.subscriptionMonths === 12 ? 'annual' : 'monthly');
+-        
+-        if (planId && subscriptionPlans[planId]) {
+-          const periodEnd = new Date();
+-          if (billingInterval === 'annual') {
+-            periodEnd.setFullYear(periodEnd.getFullYear() + 1);
+-          } else {
+-            periodEnd.setMonth(periodEnd.getMonth() + 1);
+-          }
+-          
+-          await storage.updateMerchantSubscription(merchantId, {
+-            subscriptionPlanId: planId,
+-            subscriptionStatus: 'active',
+-            paymentSubscriptionId: statusResult.data.transactionId,
+-            lastInvoiceId: statusResult.data.transactionId,
+-            currentPeriodEnd: periodEnd,
+-            billingInterval,
+-            pendingTransactionId: null,
+-            conversationsUsed: 0,
+-            conversationsResetAt: new Date(),
+-            expiryReminder7dSentAt: null,
+-            expiryReminder3dSentAt: null,
+-          });
+-
+-          await storage.clearSessionLimitFallback(merchantId);
+-          
+-          // Create notification for plan activation via billing sync
+-          const planName = subscriptionPlans[planId]?.name || planId;
+-          const billingText = billingInterval === 'annual' ? 'Annual' : 'Monthly';
+-          await storage.createMerchantNotification({
+-            merchantId,
+-            type: "subscription",
+-            title: "Plan Activated",
+-            message: `Your ${planName} plan (${billingText}) is now active until ${periodEnd.toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' })}.`,
+-            metadata: { planId, planName, billingInterval, expiresAt: periodEnd.toISOString(), status: "active" },
+-            actionUrl: "/dashboard/billing",
+-            actionLabel: "View Billing",
+-            isRead: false,
+-          });
+-          
+-          return res.json({ 
+-            synced: true, 
+-            planId,
+-            message: `Plan updated to ${planId}` 
+-          });
+-        }
+-      }
+-      
+-      res.json({ synced: false, message: "Payment not yet confirmed" });
++      const { transaction } = await pollLegacyMerchantPayment(merchant.pendingTransactionId, merchantId);
++      await clearClosedLegacyPendingPayment(merchantId, merchant.pendingTransactionId);
++      const status = transaction.status || 'pending';
++      const reconciliationPending = status === 'paid_review';
++      res.json({
++        synced: status === 'paid' || status === 'completed',
++        status,
++        reconciliationPending,
++        planId: transaction.planId,
++        message: reconciliationPending
++          ? "Payment received; entitlement confirmation is pending"
++          : status === 'paid' || status === 'completed' ? "Payment already recorded" : "Payment not yet confirmed",
++      });
+     } catch (error: any) {
+       console.error("Billing sync error:", error);
+       res.status(500).json({ error: error.message || "Failed to sync billing" });
+@@ -25381,69 +25173,17 @@ Your Telegram integration is working correctly!`;
+         return res.status(404).json({ error: "Order not found" });
+       }
+ 
+-      // If order is still PENDING and has a gateway ref, check 12Pay directly
+-      // This acts as a fallback if the webhook was delayed or missed
+-      if (order.status === "PENDING" && order.gatewayRef) {
+-        try {
+-          const { checkPaymentStatus } = await import("./twelvePayClient");
+-          const gatewayStatus = await checkPaymentStatus(order.gatewayRef);
+-          if (gatewayStatus.success && gatewayStatus.data) {
+-            const gwStatus = gatewayStatus.data.status?.toUpperCase();
+-            if (gwStatus === "PAID" || gwStatus === "SUCCESS" || gwStatus === "SETTLEMENT") {
+-              await storage.updateCoinOrder(order.id, {
+-                status: "PAID",
+-                paidAt: gatewayStatus.data.paidAt ? new Date(gatewayStatus.data.paidAt) : new Date(),
+-                paymentType: gatewayStatus.data.paymentMethod || order.paymentType,
+-              });
+-              // Mark as COMPLETED immediately (no coin API yet)
+-              await storage.updateCoinOrder(order.id, {
+-                status: "COMPLETED",
+-                creditedAt: new Date(),
+-              });
+-              // Re-fetch updated order
+-              const updatedOrder = await storage.getCoinOrderByOrderId(order_id);
+-              return res.json({
+-                success: true,
+-                order_id: updatedOrder!.orderId,
+-                status: updatedOrder!.status,
+-                amount: updatedOrder!.amount,
+-                payment_type: updatedOrder!.paymentType,
+-                paid_at: updatedOrder!.paidAt,
+-                credited_at: updatedOrder!.creditedAt,
+-                return_url: updatedOrder!.returnUrl,
+-              });
+-            } else if (gwStatus === "EXPIRED" || gwStatus === "FAILED" || gwStatus === "CANCELLED") {
+-              await storage.updateCoinOrder(order.id, {
+-                status: gwStatus,
+-                errorMessage: `Payment ${gwStatus.toLowerCase()} via gateway`,
+-              });
+-              const updatedOrder = await storage.getCoinOrderByOrderId(order_id);
+-              return res.json({
+-                success: true,
+-                order_id: updatedOrder!.orderId,
+-                status: updatedOrder!.status,
+-                amount: updatedOrder!.amount,
+-                payment_type: updatedOrder!.paymentType,
+-                paid_at: updatedOrder!.paidAt,
+-                credited_at: updatedOrder!.creditedAt,
+-                return_url: updatedOrder!.returnUrl,
+-              });
+-            }
+-          }
+-        } catch (gwError) {
+-          console.warn("Gateway status check failed, using DB status:", gwError);
+-        }
+-      }
+-      
++      const currentOrder = await pollLegacyCoinOrder(order);
+       res.json({
+         success: true,
+-        order_id: order.orderId,
+-        status: order.status,
+-        amount: order.amount,
+-        payment_type: order.paymentType,
+-        paid_at: order.paidAt,
+-        credited_at: order.creditedAt,
+-        return_url: order.returnUrl,
++        order_id: currentOrder.orderId,
++        status: currentOrder.status,
++        reconciliationPending: currentOrder.status === 'PAID_BUT_NOT_CREDITED',
++        amount: currentOrder.amount,
++        payment_type: currentOrder.paymentType,
++        paid_at: currentOrder.paidAt,
++        credited_at: currentOrder.creditedAt,
++        return_url: currentOrder.returnUrl,
+       });
+     } catch (error) {
+       console.error("Payment status error:", error);
+@@ -29367,36 +29107,17 @@ Please create a comprehensive help center article that would be useful for custo
+         return res.status(404).json({ error: "Transaction not found" });
+       }
+ 
+-      const gr = parseAddonGatewayFields(localTx.gatewayResponse);
++      const { transaction } = await pollLegacyMerchantPayment(transactionId, merchantId);
++      const gr = parseAddonGatewayFields(transaction.gatewayResponse);
+       const addonType: string | null = gr.addonType ?? gr.addon_type ?? null;
+       const txType: string = gr.type ?? "addon";
+-
+-      // If already confirmed locally (webhook may have fired)
+-      if (localTx.status === "paid" || localTx.status === "settled") {
+-        let isAddonActive = false;
+-        if (addonType) {
+-          const addonRecord = await storage.getMerchantAddon(merchantId, addonType);
+-          isAddonActive = !!addonRecord?.isActive;
+-        }
+-        return res.json({ status: "PAID", addonType, txType, isAddonActive });
+-      }
+-
+-      // Check gateway for real-time status
+-      const statusResult = await checkPaymentStatus(transactionId);
+-      if (!statusResult.success) {
+-        return res.json({ status: localTx.status?.toUpperCase() ?? "PENDING", addonType, txType, isAddonActive: false });
+-      }
+-
+-      const gatewayStatus: string = statusResult.data?.status ?? "PENDING";
+-      const isPaid = gatewayStatus === "PAID" || gatewayStatus === "SETTLED";
+-
++      const status = (transaction.status || 'pending').toUpperCase();
+       let isAddonActive = false;
+-      if (isPaid && addonType) {
++      if (addonType && ['PAID', 'SETTLED', 'COMPLETED'].includes(status)) {
+         const addonRecord = await storage.getMerchantAddon(merchantId, addonType);
+         isAddonActive = !!addonRecord?.isActive;
+       }
+-
+-      return res.json({ status: gatewayStatus, addonType, txType, isAddonActive });
++      return res.json({ status, reconciliationPending: status === 'PAID_REVIEW', addonType, txType, isAddonActive });
+     } catch (err) {
+       console.error("[addon-payment-status] error:", err);
+       res.status(500).json({ error: "Failed to check payment status" });

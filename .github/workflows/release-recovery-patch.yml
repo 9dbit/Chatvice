@@ -1,0 +1,69 @@
+name: Publish verified release recovery patch
+
+on:
+  push:
+    branches: ['fix/chatvice-release-recovery-20261202']
+    paths:
+      - '.github/workflows/release-recovery-patch.yml'
+      - 'scripts/release-recovery/routes-20261202.patch'
+
+permissions: {}
+
+concurrency:
+  group: chatvice-release-recovery-20261202
+  cancel-in-progress: false
+
+jobs:
+  publish-verified-routes:
+    if: github.repository == '9dbit/Chatvice' && github.ref == 'refs/heads/fix/chatvice-release-recovery-20261202'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      RECOVERY_BRANCH: fix/chatvice-release-recovery-20261202
+      EXPECTED_PARENT: 7268ceabc5e1e0083845e8cca2c03b71e96967a1
+      SOURCE_BLOB: bd5ded41a8082f522557bec823f6f7760636f1c1
+      TARGET_BLOB: 1be33e8c3e55339ddee96a88fd62f03178a6fcba
+      TARGET_TREE: c992c2b95dad09809a118e54c4346d8e92381d66
+      PATCH_SHA256: dfe64e46379b80a0351bd91732ff3f467a051a28b81d6f57c3cc33bb9e42a7b5
+    steps:
+      - name: Check out the exact event revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /server/routes.ts
+            /.github/workflows/release-recovery-patch.yml
+            /scripts/release-recovery/routes-20261202.patch
+      - name: Apply only the reviewed patch and verify the complete source tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = "$EXPECTED_PARENT"
+          test -z "$(git status --porcelain)"
+          remote_sha="$(git ls-remote --exit-code origin "refs/heads/$RECOVERY_BRANCH" | cut -f1)"
+          test "$remote_sha" = "$GITHUB_SHA"
+          test "$(git hash-object server/routes.ts)" = "$SOURCE_BLOB"
+          test "$(git ls-files --stage server/routes.ts | cut -d' ' -f1)" = '100644'
+          printf '%s  %s\n' "$PATCH_SHA256" 'scripts/release-recovery/routes-20261202.patch' | sha256sum --check --status
+          git apply --check scripts/release-recovery/routes-20261202.patch
+          git apply --index scripts/release-recovery/routes-20261202.patch
+          test "$(git diff --cached --name-only)" = 'server/routes.ts'
+          git diff --cached --check
+          test "$(git hash-object server/routes.ts)" = "$TARGET_BLOB"
+          test "$(git ls-files --stage server/routes.ts | cut -d' ' -f1)" = '100644'
+          recovery_index="$(mktemp)"
+          trap 'rm -f "$recovery_index"' EXIT
+          cp "$(git rev-parse --git-path index)" "$recovery_index"
+          GIT_INDEX_FILE="$recovery_index" git update-index --force-remove -- .github/workflows/release-recovery-patch.yml scripts/release-recovery/routes-20261202.patch
+          test "$(GIT_INDEX_FILE="$recovery_index" git write-tree)" = "$TARGET_TREE"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'fix(payments): reconcile legacy funds using verified persisted state'
+          remote_sha="$(git ls-remote --exit-code origin "refs/heads/$RECOVERY_BRANCH" | cut -f1)"
+          test "$remote_sha" = "$GITHUB_SHA"
+          git push origin "HEAD:refs/heads/$RECOVERY_BRANCH"

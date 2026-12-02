@@ -19,7 +19,7 @@ import { registerPaymentRoutes } from '../payments/routes';
 import { ownedSubscription } from '../payments/subscriptions';
 import { verifyLegacySignature, applyLegacyCoinTransition, reconcileLegacyNotification, pollLegacyCoinOrder, pollLegacyMerchantPayment, expireLegacyMerchantPayment, clearClosedLegacyPendingPayment } from '../payments/legacy';
 import { createQRISPayment } from '../twelvePayClient';
-import { PaymentWebhookHandler } from '../twelvePayWebhook';
+import { PaymentWebhookHandler, type PaymentWebhookPayload } from '../twelvePayWebhook';
 import { deliverPaymentReceipt } from '../payments/receipts';
 
 const databaseUrl=process.env.PAYMENTS_TEST_DATABASE_URL;
@@ -60,7 +60,7 @@ before(async()=>{
   // Fixture legacy tables use real Drizzle column types; only this disposable
   // database omits unrelated legacy constraints. The new production migration
   // is executed and validated verbatim by its actual release runner below.
-  for (const table of [tables.merchants,tables.paymentGateways,tables.paymentTransactions,tables.merchantAddons,tables.customPlanInvoices,tables.promotions,tables.promotionUsage,tables.coinOrders,tables.platformSettings,tables.addonConfigs,tables.boosterConfigs,tables.sessions]) {
+  for (const table of [tables.merchants,tables.paymentGateways,tables.paymentTransactions,tables.merchantAddons,tables.customPlanInvoices,tables.promotions,tables.promotionUsage,tables.coinOrders,tables.platformSettings,tables.addonConfigs,tables.boosterConfigs,tables.sessions,tables.merchantNotifications]) {
     const config=getTableConfig(table);
     await pool.query(`CREATE TABLE "${config.name}" (${config.columns.map(column=>`"${column.name}" ${column.getSQLType()}${column.primary?' PRIMARY KEY':''}`).join(',')})`);
   }
@@ -361,6 +361,52 @@ test('verified legacy booster callbacks retain paid funds when expiry wins the a
     assert.equal((await storage.getPaymentTransactionByExternalId(credited.reference))!.status,'paid');
     assert.equal((await storage.getMerchant(credited.merchantId))!.extraConversationsBalance,2000);
   } finally { storage.fulfillBoosterPaymentAtomic=originalFulfil; }
+});
+
+async function signedLegacyCallback(fixture: Awaited<ReturnType<typeof legacyPollFixture>>, metadata: NonNullable<PaymentWebhookPayload['metadata']>) {
+  const payload={transaction_id:fixture.reference,external_id:fixture.reference,status:'PAID' as const,amount:100000,metadata:{merchantId:fixture.merchantId,...metadata}};
+  const raw=Buffer.from(JSON.stringify(payload)),timestamp='2026-12-01T12:00:00Z',path='/api/payment/webhook';
+  const digest=createHash('sha256').update(raw).digest('base64');
+  const signature=createHmac('sha256','synthetic-pinned-secret').update(`Client-Key:synthetic-pinned-key\nRequest-Timestamp:${timestamp}\nRequest-Target:${path}\nDigest:${digest}`).digest('hex');
+  return PaymentWebhookHandler.processWebhook(payload,signature,timestamp,raw,path);
+}
+
+test('legacy booster callbacks use only the stored snapshot when the type label is missing and callback metadata names other products',async()=>{
+  for (const metadata of [
+    {type:'addon',addonType:'appointment_scheduling'},
+    {type:'custom_subscription',planId:'custom',customConversationsLimit:'999999'},
+    {type:'subscription',planId:'enterprise',billingInterval:'annual'},
+  ]) {
+    const fixture=await legacyPollFixture();
+    const entitlement={name:'Stored legacy quota',quotaField:'extraConversationsBalance',quotaAmount:2000} as tables.BoosterEntitlementSnapshot;
+    // This historical shape has enough immutable data to credit the quota but
+    // intentionally has no top-level boosterType label or callback metadata.
+    await pool.query('UPDATE payment_transactions SET gateway_response=$2 WHERE id=$1',[fixture.transactionId,JSON.stringify({type:'booster',snapshot:entitlement})]);
+    const result=await signedLegacyCallback(fixture,metadata);
+    assert.equal(result.success,true);assert.equal(result.message,'Booster applied');
+    const saved=(await storage.getMerchant(fixture.merchantId))!;
+    assert.equal(saved.extraConversationsBalance,2000);assert.equal(saved.subscriptionPlanId,'free');assert.equal(saved.currentPeriodEnd,null);
+    assert.equal(await count('merchant_addons','merchant_id=$1',[fixture.merchantId]),0);
+    assert.equal((await storage.getPaymentTransactionByExternalId(fixture.reference))!.status,'paid');
+    assert.equal(await count('merchant_notifications','merchant_id=$1',[fixture.merchantId]),1);
+    const replay=await signedLegacyCallback(fixture,metadata);
+    assert.equal(replay.message,'Already processed');
+    assert.equal((await storage.getMerchant(fixture.merchantId))!.extraConversationsBalance,2000);
+    assert.equal(await count('merchant_notifications','merchant_id=$1',[fixture.merchantId]),1);
+  }
+});
+
+test('legacy booster callbacks reject non-IDR rows and preserve malformed snapshot payments for review',async()=>{
+  for (const invalid of ['currency','quotaField']) {
+    const fixture=await legacyPollFixture();
+    const entitlement={name:'Stored legacy quota',quotaField:invalid==='quotaField'?'__proto__':'extraConversationsBalance',quotaAmount:2000};
+    await pool.query('UPDATE payment_transactions SET currency=$2,gateway_response=$3 WHERE id=$1',[fixture.transactionId,invalid==='currency'?'USD':'IDR',JSON.stringify({type:'booster',snapshot:entitlement})]);
+    const result=await signedLegacyCallback(fixture,{type:'addon',addonType:'appointment_scheduling'});
+    assert.equal(result.success,invalid!=='currency');
+    assert.equal((await storage.getPaymentTransactionByExternalId(fixture.reference))!.status,invalid==='currency'?'pending':'paid_review');
+    assert.equal((await storage.getMerchant(fixture.merchantId))!.extraConversationsBalance,0);
+    assert.equal(await count('merchant_addons','merchant_id=$1',[fixture.merchantId]),0);
+  }
 });
 
 test('HTTP payment boundaries enforce authentication, same origin and ownership while exposing safe readiness',async()=>{

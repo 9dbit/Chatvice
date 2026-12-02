@@ -24,7 +24,7 @@ prepared behind explicit merchant-contract and callback-readiness gates.
 | Historical payment identity | Polls compare the stored provider reference and exact amount; credentials resolve against the original merchant order. Missing bindings cannot use the current default gateway. |
 | Legacy merchant payments | Subscription and add-on payments enter `paid_review` instead of receiving separate, non-atomic entitlement writes from status endpoints. |
 | Concurrent failure and expiry | Conditional transitions preserve verified funds and cannot clear a newer checkout pointer. |
-| Legacy boosters | Valid immutable snapshots retain atomic fulfilment; an expiry winning the claim preserves the later verified payment for review. Replays cannot grant quota twice. |
+| Legacy boosters | Only the verified stored transaction and immutable snapshot select the beneficiary and quota. Callback metadata cannot select another product path. An expiry winning the claim preserves verified funds for review; replays cannot grant quota twice. |
 | Billing and checkout | A verified payment awaiting reconciliation shows a persistent payment-received notice. Polling/expiry stop, and the user is told not to pay again for that purchase. A return URL alone cannot claim activation. |
 | Top-up security | Registered handlers are exercised for missing-key rejection, 30-minute HS256 issuance, rejection of HS384 and retired payment creation. |
 | AI workflow | Ubuntu 24.04 is pinned to the environment supported by its browser dependencies. |
@@ -33,17 +33,19 @@ prepared behind explicit merchant-contract and callback-readiness gates.
 
 | Check | Result |
 | --- | --- |
-| Payment integration on fresh local PostgreSQL | 24/24, including six additional legacy regression groups |
+| Payment integration on fresh local PostgreSQL | 26/26, including canonical snapshot dispatch, conflicting callback metadata, replay and legacy reconciliation regressions |
+| Registered legacy status route behavior | 11/11, exercising the actual handlers with synthetic dependencies |
 | Actual Chromium payment UI at 1280 px and 390 px | 28/28, including eight review-state scenarios |
 | Registered top-up handlers and background-job safety | 6/6 |
 | Top-up helper Vitest | 4/4 |
 | No-send/no-charge provider-preflight tests | 5/5 |
 | Integrated client/server production build | Passed |
-| Repository TypeScript comparison | 264 existing diagnostics versus 265 at the reviewed candidate; no introduced diagnostic signatures and one removed |
+| Repository TypeScript comparison | 264 existing diagnostics versus 265 at commit `78a217c`; no introduced file/error-code/source-statement signatures and one removed |
 
 Provider and API responses in these tests are synthetic. No real customer message
 or payment is sent. The complete repository TypeScript audit is not clean; the
-comparison normalizes shifted source locations and checkout paths. Confirm the
+comparison matches diagnostics by file, error code and source statement to account
+for shifted source locations and checkout paths. Confirm the
 required GitHub Actions checks on the exact revision selected for deployment.
 
 Focused commands, using each workflow's disposable local database fixtures:
@@ -51,6 +53,7 @@ Focused commands, using each workflow's disposable local database fixtures:
 ```sh
 node --import tsx --test server/__tests__/customer-email-auth.integration.test.ts
 node --import tsx --test server/__tests__/payment-engine.integration.test.ts
+node --test server/__tests__/legacy-payment-routes.node.test.mjs
 node --test script/chatvice-release-preflight.test.mjs
 node --experimental-strip-types --test server/__tests__/postcutover-security.node.test.mjs
 node scripts/customer-auth-browser.mjs

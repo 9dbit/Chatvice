@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import { storage } from './storage';
+import { moneyMinor } from './payments/protocol';
 import type { PaymentGateway } from '@shared/schema';
 
 let cachedGateway: PaymentGateway | null = null;
@@ -249,9 +250,9 @@ export async function createPaymentLinkPayment(request: CreatePaymentLinkRequest
   return { success: false, gatewayName: '12Pay (retired)', error: '12Pay checkout is retired. Select PayPal or E2Pay.' };
 }
 
-export async function checkPaymentStatus(transactionId: string): Promise<PaymentStatusResponse> {
+export async function checkPaymentStatus(transactionId: string, externalOrderId = transactionId): Promise<PaymentStatusResponse> {
   try {
-    const { clientKey, apiBaseUrl } = await getGatewayCredentials(transactionId);
+    const { clientKey, apiBaseUrl } = await getGatewayCredentials(externalOrderId);
 
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 15000);
@@ -264,6 +265,7 @@ export async function checkPaymentStatus(transactionId: string): Promise<Payment
           'Client-key': clientKey,
         },
         signal: controller.signal,
+        redirect: 'error',
       });
     } catch (fetchError: any) {
       clearTimeout(timeoutId);
@@ -298,8 +300,6 @@ export async function checkPaymentStatus(transactionId: string): Promise<Payment
       };
     }
 
-    console.log('Payment status check response:', JSON.stringify(data));
-
     if (!response.ok || (typeof data.status === 'number' && data.status !== 200)) {
       console.warn('Payment status API error:', data);
       return {
@@ -309,7 +309,14 @@ export async function checkPaymentStatus(transactionId: string): Promise<Payment
     }
     
     const responseData = data.data || data;
-    const rawStatus = (responseData.status || '').toUpperCase();
+    const returnedReference = typeof responseData.identifier_id === 'string'
+      ? responseData.identifier_id
+      : Number.isSafeInteger(responseData.identifier_id) ? String(responseData.identifier_id) : null;
+    if (returnedReference !== transactionId) {
+      return { success: false, error: 'Payment reference does not match the stored legacy order' };
+    }
+    const amount = moneyMinor(responseData.amount, 'IDR');
+    const rawStatus = typeof responseData.status === 'string' ? responseData.status.toUpperCase() : '';
     const normalizedStatus: 'PENDING' | 'WAITING_FOR_PAYMENT' | 'PAID' | 'SETTLED' | 'EXPIRED' | 'CANCELLED' | 'FAILED' =
       rawStatus === 'PAID' ? 'PAID' :
       rawStatus === 'SETTLED' ? 'SETTLED' :
@@ -322,9 +329,9 @@ export async function checkPaymentStatus(transactionId: string): Promise<Payment
     return {
       success: true,
       data: {
-        transactionId: responseData.identifier_id || transactionId,
-        orderId: responseData.identifier_id || transactionId,
-        amount: parseFloat(responseData.amount) || 0,
+        transactionId: returnedReference,
+        orderId: externalOrderId,
+        amount,
         status: normalizedStatus,
         paidAt: responseData.transaction_time,
         paymentMethod: responseData.payment_code || responseData.bank_name,

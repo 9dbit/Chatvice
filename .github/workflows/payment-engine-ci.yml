@@ -6,6 +6,7 @@ on:
     paths:
       - "server/payments/**"
       - "server/__tests__/payment-engine.integration.test.ts"
+      - "server/__tests__/legacy-payment-routes.node.test.mjs"
       - "server/routes.ts"
       - "server/index.ts"
       - "server/twelvePay*.ts"
@@ -58,6 +59,8 @@ jobs:
         run: npm ci --no-audit --no-fund
       - name: Verify payment integrity and recovery on disposable PostgreSQL
         run: node --import tsx --test server/__tests__/payment-engine.integration.test.ts
+      - name: Verify retained payment routes preserve verified funds
+        run: node --test server/__tests__/legacy-payment-routes.node.test.mjs
       - name: Verify read-only release checks never send mail or create payments
         run: node --test script/chatvice-release-preflight.test.mjs
       - name: Install browser for synthetic payment tests
