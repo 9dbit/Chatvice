@@ -14,7 +14,7 @@ function SandboxQA(){
  <section><h2>Monthly renewal · $19 USD sandbox</h2><p>The fixture allows an immediate first sandbox charge after approval.</p>
  <button onClick={()=>void action(async()=>{const r=await api('/api/paypal/subscription',{}, {'Idempotency-Key':requestKey});if(r.approveUrl)window.location.href=r.approveUrl;})}>Start sandbox renewal approval</button>
  {renewal?.approveUrl&&<a href={renewal.approveUrl}>Continue existing approval</a>}
- {renewal&&<><p>PayPal status: {renewal.status}</p><button onClick={()=>void action(async()=>{await api('/api/paypal/subscription/cancel',{});})}>Cancel sandbox renewal</button></>}
+ {renewal&&<><p>PayPal status: {renewal.status}</p>{!['APPROVAL_PENDING','CANCELLED','EXPIRED'].includes(renewal.status)&&<button onClick={()=>void action(async()=>{await api('/api/paypal/subscription/cancel',{});})}>Cancel sandbox renewal</button>}</>}
  </section><section><h2>Evidence</h2><button onClick={()=>void refresh()}>Refresh evidence</button><pre>{JSON.stringify({renewal,...state},null,2)}</pre></section></>}
  <p role="status">{message}</p></main>;
 }

@@ -75,6 +75,9 @@ export function registerRecurringRoutes(app:Express,requireMerchant:RequestHandl
     const subscription=await ownedSubscription(req.session.merchantId!,config.mode,true);
     const remote=await paypalRequest(config.mode,'/v1/billing/subscriptions/'+subscription.provider_subscription_id);
     if (remote.id!==subscription.provider_subscription_id) throw new PaymentError(409,'SUBSCRIPTION_MISMATCH','Subscription does not match this account');
+    // PayPal cannot cancel an agreement that the buyer has not approved.
+    // Keep its reservation: its existing approval link may still be usable.
+    if (remote.status==='APPROVAL_PENDING') throw new PaymentError(409,'SUBSCRIPTION_APPROVAL_PENDING','Automatic renewal is not active. No automatic charges can start until you approve in PayPal.');
     if (!['CANCELLED','EXPIRED'].includes(remote.status)) await paypalRequest(config.mode,'/v1/billing/subscriptions/'+subscription.provider_subscription_id+'/cancel','POST',{reason:'Merchant requested cancellation'},'cancel:'+subscription.provider_subscription_id);
     await pool.query("UPDATE payment_subscriptions_v2 SET status='cancelled' WHERE provider='paypal' AND mode=$1 AND provider_subscription_id=$2 AND merchant_id=$3",[config.mode,subscription.provider_subscription_id,req.session.merchantId!]);
     await pool.query('DELETE FROM payment_subscription_reservations_v2 WHERE merchant_id=$1 AND mode=$2',[req.session.merchantId!,config.mode]);

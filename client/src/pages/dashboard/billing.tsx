@@ -2813,7 +2813,7 @@ export default function BillingPage() {
                     <a href={paypalSubStatus.approveUrl}>Continue PayPal Approval</a>
                   </Button>
                 )}
-                <Button
+                {renewalStatus !== 'APPROVAL_PENDING' && <Button
                   variant="outline"
                   size="sm"
                   data-testid="button-cancel-paypal-renewal"
@@ -2826,20 +2826,23 @@ export default function BillingPage() {
                         credentials: 'include',
                         headers: { 'Content-Type': 'application/json' },
                       });
-                      if (!res.ok) throw new Error('Failed to cancel');
+                      if (!res.ok) {
+                        const result = await res.json().catch(() => ({}));
+                        throw new Error(result.error || 'Failed to cancel auto-renewal. Please try again.');
+                      }
                       recurringRequestKey.current = crypto.randomUUID();
                       toast({ title: 'Auto-renewal cancelled', description: 'Your subscription will no longer auto-renew.' });
                       queryClient.invalidateQueries({ queryKey: ['/api/billing/status'] });
                       queryClient.invalidateQueries({ queryKey: ['/api/paypal/subscription/status'] });
-                    } catch {
-                      toast({ title: 'Error', description: 'Failed to cancel auto-renewal. Please try again.', variant: 'destructive' });
+                    } catch (error) {
+                      toast({ title: 'Error', description: error instanceof Error ? error.message : 'Failed to cancel auto-renewal. Please try again.', variant: 'destructive' });
                     } finally {
                       setPaypalAutoRenewalLoading(false);
                     }
                   }}
                 >
                   {paypalAutoRenewalLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : ['CANCELLED','EXPIRED'].includes(renewalStatus || '') ? 'Confirm Renewal Ended' : 'Cancel Auto-Renewal'}
-                </Button>
+                </Button>}
                 </div>
               </div>
             ) : (
