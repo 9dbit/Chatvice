@@ -1,0 +1,45 @@
+name: Isolated database recovery check
+
+on:
+  pull_request:
+    paths:
+      - 'Dockerfile.db-restore-check'
+      - 'config/db-backup-runtime/**'
+      - 'script/database-backup.mjs'
+      - 'script/database-restore-check*'
+      - '.github/workflows/database-restore-check.yml'
+  push:
+    branches: ['feat/chatvice-logical-backup-*']
+    paths:
+      - 'Dockerfile.db-restore-check'
+      - 'config/db-backup-runtime/**'
+      - 'script/database-backup.mjs'
+      - 'script/database-restore-check*'
+      - '.github/workflows/database-restore-check.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native-isolated-recovery:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the actual unprivileged PostgreSQL 18 rehearsal image
+        run: docker build --file Dockerfile.db-restore-check --tag chatvice-db-restore-check:test .
+      - name: Exercise full Core and Mail restores, tampering guards, failure cleanup and credential isolation
+        run: >-
+          docker run --rm --network none --entrypoint node
+          --volume "$PWD/script/database-restore-check.test.mjs:/app/script/database-restore-check.test.mjs:ro"
+          --env BACKUP_REQUIRE_INTEGRATION=true
+          chatvice-db-restore-check:test --test script/database-restore-check.test.mjs
+      - name: Confirm an unconfigured job refuses to run
+        shell: bash
+        run: |
+          if docker run --rm --network none chatvice-db-restore-check:test > runtime-result.json 2>&1; then
+            echo 'Unconfigured restore unexpectedly succeeded'
+            exit 1
+          fi
+          node -e 'const fs=require("fs"); const result=JSON.parse(fs.readFileSync("runtime-result.json","utf8")); if(result.code!=="RESTORE_OPERATION_REQUIRED") process.exit(1)'
