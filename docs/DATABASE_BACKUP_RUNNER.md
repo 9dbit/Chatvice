@@ -61,6 +61,7 @@ object contents into public pull requests, logs, or command arguments.
 | `BACKUP_S3_ENDPOINT` | HTTPS-only S3-compatible origin, without credentials, path, query or fragment. |
 | `BACKUP_S3_BUCKET` | Verified private destination bucket. |
 | `BACKUP_S3_REGION` | Provider's signing region; defaults to `auto`. |
+| `BACKUP_S3_URL_STYLE` | `path` (default, suitable for an R2 path-style endpoint) or `virtual` (bucket subdomain). Set the style required by the provider's credentials metadata. |
 | `BACKUP_S3_ACCESS_KEY_ID` | Dedicated destination credential or a verified secret reference. |
 | `BACKUP_S3_SECRET_ACCESS_KEY` | Matching secret. |
 | `BACKUP_S3_SESSION_TOKEN` | Optional temporary-credential session token. |
@@ -79,6 +80,15 @@ Before using an existing bucket, verify private access and scope the backup
 credential to `PutObject` and `GetObject` under the approved backup prefix.
 The job does not request a public ACL or expose a public URL. It cannot change
 bucket policies. Provider configuration must enforce the intended access scope.
+Railway-managed buckets are private and expose endpoint, bucket, region and
+credential references to services in the same environment. Their current
+documentation uses virtual-hosted addressing: set `BACKUP_S3_URL_STYLE=virtual`
+when that is the bucket's stated URL style, and reference the provider's base
+`ENDPOINT` and actual S3 `BUCKET` separately. Do not put a bucket subdomain into
+`ENDPOINT` or substitute a display name for `BUCKET`. Existing R2 endpoints can
+retain the default `path` mode. No credential value needs to be copied or logged.
+Virtual mode rejects IP endpoints and dotted bucket names because the SDK could
+otherwise silently use path addressing for those combinations over HTTPS.
 Verify that the provider supports conditional `PutObject`; an unsupported or
 failed condition is a failed backup, and the job never falls back to an
 unconditional write. Retention, lifecycle deletion, and key rotation are separate
@@ -120,7 +130,8 @@ runs its tests against PostgreSQL 18 and a local HTTPS S3 fixture using syntheti
 credentials. It requires the integration test instead of allowing a skip.
 Coverage includes exact source guards, inherited-environment isolation, key and
 size policy, AES-GCM tampering, private permissions, preservation of existing
-files, sanitized errors, signed conditional writes, corrupt readback refusal,
+files, sanitized errors, signed conditional writes, actual SDK addressing for
+path and virtual-host styles, corrupt readback refusal,
 full native dump/restore, Unicode/JSON/binary records and restored indexes.
 
 For local checks, install only the runner's isolated dependencies:
@@ -159,3 +170,4 @@ private release record before treating this as a migration prerequisite met.
 - [PostgreSQL 18 pg_restore](https://www.postgresql.org/docs/18/app-pgrestore.html)
 - [PostgreSQL Debian repository and signing key](https://www.postgresql.org/download/linux/debian/)
 - [Amazon S3 conditional writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html)
+- [Railway private buckets, URL styles and references](https://docs.railway.com/storage-buckets)

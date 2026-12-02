@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createServer, Agent } from 'node:https';
+import { Readable } from 'node:stream';
 import { parseConfig, sealBackupFile, openBackupFile, createStorage, runBackup, runPostgres } from './database-backup.mjs';
 
 const testKey = 'a1'.repeat(32);
@@ -40,6 +41,9 @@ test('configuration pins the exact database and host and strips inherited Postgr
     { DATABASE_URL: fixtureEnv().DATABASE_URL + '?sslmode=require' },
     { BACKUP_SSLMODE: '' }, { BACKUP_ENCRYPTION_KEY: 'short' }, { BACKUP_OPERATION: '' },
     { BACKUP_S3_ENDPOINT: 'http://127.0.0.1' }, { BACKUP_S3_ENDPOINT: 'https://name:password@example.invalid' },
+    { BACKUP_S3_URL_STYLE: 'unexpected' },
+    { BACKUP_S3_URL_STYLE: 'virtual' },
+    { BACKUP_S3_URL_STYLE: 'virtual', BACKUP_S3_ENDPOINT: 'https://storage.example.invalid', BACKUP_S3_BUCKET: 'synthetic.backup.bucket' },
     { BACKUP_OBJECT_PREFIX: 'archive/' }, { BACKUP_OBJECT_PREFIX: 'database-backups/../' },
     { BACKUP_STORAGE_PRIVATE: '' }, { BACKUP_MAX_BYTES: String(1024 ** 3) }, { BACKUP_MAX_BYTES: '-1' },
   ]) assert.throws(() => parseConfig(fixtureEnv(overrides)), undefined, JSON.stringify(Object.keys(overrides)));
@@ -138,6 +142,31 @@ test('real S3 SDK over local HTTPS enforces conditional writes without overwrite
 });
 
 const integrationUrl = process.env.BACKUP_TEST_DATABASE_URL;
+test('actual signed S3 requests use provider-selected virtual-host or path addressing', async () => {
+  const objectKey = 'database-backups/v1/synthetic-test/addressing.cvpg', observed = [];
+  for (const style of ['path', 'virtual']) {
+    const config = parseConfig(fixtureEnv({ BACKUP_S3_ENDPOINT: 'https://storage.example.invalid', BACKUP_S3_URL_STYLE: style }));
+    const storage = createStorage(config.storage, { requestHandler: {
+      async handle(request) {
+        observed.push({ style, hostname: request.hostname, path: request.path, headers: request.headers });
+        return { response: { statusCode: 200, headers: { etag: '"synthetic-etag"' }, body: Readable.from([]) } };
+      }, destroy() {},
+    } });
+    try { await storage.put(objectKey, Buffer.from('synthetic'), 9, 'application/octet-stream'); }
+    finally { storage.close(); }
+  }
+  assert.equal(observed.length, 2);
+  assert.equal(observed[0].hostname, 'storage.example.invalid');
+  assert.equal(observed[0].path, `/synthetic-backup-bucket/${objectKey}`);
+  assert.equal(observed[1].hostname, 'synthetic-backup-bucket.storage.example.invalid');
+  assert.equal(observed[1].path, `/${objectKey}`);
+  for (const request of observed) {
+    assert.equal(request.headers['if-none-match'], '*');
+    assert.equal(request.headers.host, request.hostname);
+    assert.match(request.headers.authorization, /^AWS4-HMAC-SHA256 /);
+    assert.match(request.headers.authorization, /SignedHeaders=[^,]*host/);
+  }
+});
 const requireIntegration = process.env.BACKUP_REQUIRE_INTEGRATION === 'true';
 test('native PG18 dump, HTTPS upload/readback, decrypt and full restore preserve synthetic records', {
   skip: !integrationUrl && !requireIntegration,

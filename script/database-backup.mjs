@@ -3,6 +3,7 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID }
 import { createReadStream, createWriteStream } from 'node:fs';
 import { chmod, lstat, mkdtemp, open, rm, statfs } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { isIP } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { createRequire } from 'node:module';
 import { spawn } from 'node:child_process';
@@ -53,7 +54,11 @@ export function parseConfig(env = process.env) {
   let endpoint;
   try { endpoint = new URL(env.BACKUP_S3_ENDPOINT); } catch { fail('STORAGE_ENDPOINT_INVALID'); }
   if (endpoint.protocol !== 'https:' || endpoint.username || endpoint.password || endpoint.search || endpoint.hash || endpoint.pathname !== '/') fail('STORAGE_ENDPOINT_INVALID');
+  const urlStyle = env.BACKUP_S3_URL_STYLE || 'path';
+  if (!['path', 'virtual'].includes(urlStyle)) fail('STORAGE_URL_STYLE_INVALID');
   if (!/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(env.BACKUP_S3_BUCKET || '')) fail('STORAGE_BUCKET_INVALID');
+  // The SDK silently falls back to path addressing for dotted HTTPS buckets or IP endpoints.
+  if (urlStyle === 'virtual' && (env.BACKUP_S3_BUCKET.includes('.') || isIP(endpoint.hostname.replace(/^\[|\]$/g, '')))) fail('STORAGE_VIRTUAL_ADDRESS_INVALID');
   if (!boundedText(env.BACKUP_S3_ACCESS_KEY_ID, 256) || !boundedText(env.BACKUP_S3_SECRET_ACCESS_KEY, 4096)) fail('STORAGE_CREDENTIALS_REQUIRED');
   if (env.BACKUP_S3_SESSION_TOKEN !== undefined && !boundedText(env.BACKUP_S3_SESSION_TOKEN, 8192)) fail('STORAGE_CREDENTIALS_INVALID');
   const maxBytes = Number(env.BACKUP_MAX_BYTES || MAX_BACKUP_BYTES);
@@ -74,7 +79,7 @@ export function parseConfig(env = process.env) {
     database, host, scope, prefix, maxBytes, timeoutMs, pgEnvironment,
     encryptionKey: env.BACKUP_ENCRYPTION_KEY,
     binaries: { dump: env.PG_DUMP_BIN || 'pg_dump', restore: env.PG_RESTORE_BIN || 'pg_restore', psql: env.PSQL_BIN || 'psql' },
-    storage: { endpoint: endpoint.href, region: env.BACKUP_S3_REGION || 'auto', bucket: env.BACKUP_S3_BUCKET,
+    storage: { endpoint: endpoint.href, region: env.BACKUP_S3_REGION || 'auto', bucket: env.BACKUP_S3_BUCKET, urlStyle,
       credentials: { accessKeyId: env.BACKUP_S3_ACCESS_KEY_ID, secretAccessKey: env.BACKUP_S3_SECRET_ACCESS_KEY,
         ...(env.BACKUP_S3_SESSION_TOKEN ? { sessionToken: env.BACKUP_S3_SESSION_TOKEN } : {}) } },
   };
@@ -175,7 +180,7 @@ export async function runPostgres(binary, args, environment, { output, maxBytes 
 export function createStorage(config, options = {}) {
   const { S3Client, PutObjectCommand, GetObjectCommand } = require('@aws-sdk/client-s3');
   const client = new S3Client({ endpoint: config.endpoint, region: config.region, credentials: config.credentials,
-    forcePathStyle: true, maxAttempts: 1, requestChecksumCalculation: 'WHEN_REQUIRED', responseChecksumValidation: 'WHEN_REQUIRED', ...options });
+    forcePathStyle: config.urlStyle !== 'virtual', maxAttempts: 1, requestChecksumCalculation: 'WHEN_REQUIRED', responseChecksumValidation: 'WHEN_REQUIRED', ...options });
   return {
     async put(key, body, size, type, signal) {
       const result = await client.send(new PutObjectCommand({ Bucket: config.bucket, Key: key, Body: body,
