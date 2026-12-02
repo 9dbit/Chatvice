@@ -4,9 +4,14 @@ import { storage } from '../storage';
 import { requirePaymentConfig, assertSameOrigin } from './config';
 import { PaymentError, moneyMinor, moneyText } from './protocol';
 import { quoteProduct, type ProductSnapshot } from './quote';
-import { createIntent, bindOrder, fulfilPayment } from './store';
+import { createIntent, bindOrder, fulfilPayment, type PaymentIntent } from './store';
 import { paypalRequest } from './paypal';
 import { paymentHandler, requirePaymentSchema, paymentRequestKey } from './routes';
+
+function approvalUrl(remote:Record<string,any>,mode:'live'|'sandbox'):string|null {
+  const href=remote.links?.find((link:any)=>link.rel==='approve')?.href;
+  try { const url=new URL(href);return url.protocol==='https:' && !url.username && !url.password && !url.port && url.hostname===(mode==='live'?'www.paypal.com':'www.sandbox.paypal.com')?url.href:null; } catch { return null; }
+}
 
 export async function ownedSubscription(merchantId:string, mode:'sandbox'|'live', activeOnly=false) {
   const row=(await pool.query(`SELECT * FROM payment_subscriptions_v2 WHERE provider='paypal' AND mode=$1 AND merchant_id=$2 ${activeOnly?"AND status IN ('pending','active','suspended','approval_pending','approved')":''} ORDER BY created_at DESC LIMIT 1`,[mode,merchantId])).rows[0];
@@ -28,16 +33,23 @@ export function registerRecurringRoutes(app:Express,requireMerchant:RequestHandl
     const merchant=await storage.getMerchant(req.session.merchantId!);
     if (!merchant || merchant.subscriptionStatus!=='active' || merchant.billingInterval!=='monthly' || merchant.subscriptionPlanId==='free') throw new PaymentError(409,'SUBSCRIPTION_NOT_ELIGIBLE','Automatic renewal requires an active monthly paid plan');
     if (merchant.paypalSubscriptionId) throw new PaymentError(409,'SUBSCRIPTION_EXISTS','Cancel your existing automatic renewal before creating another');
-    const snapshot=await quoteProduct(merchant.id,{productType:'subscription',productId:merchant.subscriptionPlanId,billingInterval:'monthly',provider:'paypal'});
+    let snapshot=await quoteProduct(merchant.id,{productType:'subscription',productId:merchant.subscriptionPlanId,billingInterval:'monthly',provider:'paypal'});
     const periodEnd=merchant.currentPeriodEnd?new Date(merchant.currentPeriodEnd):null;
     snapshot.billingAnchorDay=periodEnd && periodEnd>new Date()?periodEnd.getUTCDate():new Date().getUTCDate();
-    const intent=await createIntent(pool,{merchantId:merchant.id,provider:'paypal',mode:config.mode,credentialVersion:config.credentialVersion,requestKey:'sub_'+paymentRequestKey(req),snapshot});
+    let intent=await createIntent(pool,{merchantId:merchant.id,provider:'paypal',mode:config.mode,credentialVersion:config.credentialVersion,requestKey:'sub_'+paymentRequestKey(req),snapshot});
     await pool.query('INSERT INTO payment_subscription_reservations_v2(merchant_id,mode,intent_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING',[merchant.id,config.mode,intent.id]);
     const reservation=(await pool.query('SELECT intent_id FROM payment_subscription_reservations_v2 WHERE merchant_id=$1 AND mode=$2',[merchant.id,config.mode])).rows[0];
-    if (reservation?.intent_id!==intent.id) throw new PaymentError(409,'SUBSCRIPTION_EXISTS','Resume or cancel the existing automatic renewal setup first');
+    if (reservation?.intent_id!==intent.id) {
+      const reserved=(await pool.query<PaymentIntent>("SELECT * FROM payment_intents_v2 WHERE id=$1 AND merchant_id=$2 AND provider='paypal' AND mode=$3",[reservation?.intent_id,merchant.id,config.mode])).rows[0];
+      if (!reserved) throw new PaymentError(409,'SUBSCRIPTION_RECONCILIATION_REQUIRED','This renewal setup needs review');
+      intent=reserved;
+    }
+    if (intent.credential_version!==config.credentialVersion || intent.snapshot.productId!==snapshot.productId || intent.snapshot.months!==1) throw new PaymentError(409,'SUBSCRIPTION_RECONCILIATION_REQUIRED','Review the previous renewal setup before changing its plan or configuration');
+    snapshot=intent.snapshot;
     const existing=(await pool.query("SELECT provider_subscription_id FROM payment_subscriptions_v2 WHERE provider='paypal' AND mode=$1 AND merchant_id=$2 AND status IN ('pending','active','suspended') LIMIT 1",[config.mode,merchant.id])).rows[0];
     if (existing && existing.provider_subscription_id!==intent.provider_order_id) throw new PaymentError(409,'SUBSCRIPTION_EXISTS','Resume or cancel the existing automatic renewal setup first');
     if (!intent.provider_order_id) {
+      if (new Date(intent.expires_at)<new Date()) throw new PaymentError(409,'SUBSCRIPTION_RECONCILIATION_REQUIRED','The previous renewal setup timed out. Contact support to verify it before trying again.');
       const product=await paypalRequest(config.mode,'/v1/catalogs/products','POST',{name:('Chatvice '+snapshot.name).slice(0,127),type:'SERVICE',category:'SOFTWARE'},`product:${config.mode}:${snapshot.productId}`);
       const plan=await paypalRequest(config.mode,'/v1/billing/plans','POST',{product_id:product.id,name:('Chatvice '+snapshot.name+' monthly').slice(0,127),status:'ACTIVE',billing_cycles:[{frequency:{interval_unit:'MONTH',interval_count:1},tenure_type:'REGULAR',sequence:1,total_cycles:0,pricing_scheme:{fixed_price:{value:moneyText(intent.amount_minor,'USD'),currency_code:'USD'}}}],payment_preferences:{auto_bill_outstanding:false,payment_failure_threshold:2}},`plan:${config.mode}:${snapshot.productId}:${intent.amount_minor}`);
       const subscription=await paypalRequest(config.mode,'/v1/billing/subscriptions','POST',{plan_id:plan.id,custom_id:intent.id,...(periodEnd && periodEnd.getTime()>Date.now()+60000?{start_time:periodEnd.toISOString()}:{}),subscriber:{email_address:merchant.email},application_context:{brand_name:'Chatvice',shipping_preference:'NO_SHIPPING',user_action:'SUBSCRIBE_NOW',return_url:config.origin+'/dashboard/billing',cancel_url:config.origin+'/dashboard/billing'}},'subscription:'+intent.id);
@@ -46,9 +58,9 @@ export function registerRecurringRoutes(app:Express,requireMerchant:RequestHandl
       await bindOrder(pool,intent.id,subscription.id);intent.provider_order_id=subscription.id;
     }
     const remote=await paypalRequest(config.mode,'/v1/billing/subscriptions/'+intent.provider_order_id);
-    const approveUrl=remote.links?.find((link:any)=>link.rel==='approve')?.href;
-    let valid=false;try { const url=new URL(approveUrl);valid=url.protocol==='https:' && url.hostname===(config.mode==='live'?'www.paypal.com':'www.sandbox.paypal.com'); } catch {}
-    if (!valid) throw new PaymentError(409,'SUBSCRIPTION_PENDING','This renewal is already approved or needs review. Check billing before creating another.');
+    if (remote.id!==intent.provider_order_id) throw new PaymentError(409,'SUBSCRIPTION_MISMATCH','Subscription does not match this account');
+    const approveUrl=approvalUrl(remote,config.mode);
+    if (!approveUrl) throw new PaymentError(409,'SUBSCRIPTION_PENDING','This renewal is already approved or needs review. Check billing before creating another.');
     res.json({approveUrl,subscriptionId:intent.provider_order_id});
   }));
   app.get('/api/paypal/subscription/status',requireMerchant,paymentHandler(async(req,res)=>{
@@ -56,7 +68,7 @@ export function registerRecurringRoutes(app:Express,requireMerchant:RequestHandl
     const subscription=await ownedSubscription(req.session.merchantId!,config.mode);
     const remote=await paypalRequest(config.mode,'/v1/billing/subscriptions/'+subscription.provider_subscription_id);
     if (remote.id!==subscription.provider_subscription_id) throw new PaymentError(409,'SUBSCRIPTION_MISMATCH','Subscription does not match this account');
-    res.json({status:remote.status,id:remote.id,subscriptionId:remote.id,legacy:!!subscription.legacy,nextBillingTime:remote.billing_info?.next_billing_time || null,lastPaymentAmount:remote.billing_info?.last_payment?.amount?.value || null,lastPaymentStatus:remote.billing_info?.failed_payments_count?'failed':remote.billing_info?.last_payment?'succeeded':'pending'});
+    res.json({status:remote.status,id:remote.id,subscriptionId:remote.id,legacy:!!subscription.legacy,approveUrl:remote.status==='APPROVAL_PENDING'?approvalUrl(remote,config.mode):null,nextBillingTime:remote.billing_info?.next_billing_time || null,lastPaymentAmount:remote.billing_info?.last_payment?.amount?.value || null,lastPaymentStatus:remote.billing_info?.failed_payments_count?'failed':remote.billing_info?.last_payment?'succeeded':'pending'});
   }));
   app.post('/api/paypal/subscription/cancel',requireMerchant,paymentHandler(async(req,res)=>{
     const config=requirePaymentConfig('paypal',true);assertSameOrigin(req.get('origin'),config.origin);await requirePaymentSchema();

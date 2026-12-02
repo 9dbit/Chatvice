@@ -423,6 +423,42 @@ test('legacy PayPal owner can inspect and cancel renewal without a v2 subscripti
   const status=await request(app).get('/api/paypal/subscription/status').set('x-test-merchant',id);assert.equal(status.status,200);assert.equal(status.body.legacy,true);assert.equal(status.body.lastPaymentAmount,'19.00');assert.equal(status.body.subscriptionId,'I-LEGACY');
   const cancel=await request(app).post('/api/paypal/subscription/cancel').set('x-test-merchant',id).set('origin','https://chatvice.test').send({});assert.equal(cancel.status,200);assert.equal(cancellations,1);assert.equal((await pool.query('SELECT paypal_subscription_id FROM merchants WHERE id=$1',[id])).rows[0].paypal_subscription_id,null);globalThis.fetch=forbidFetch;
 });
+test('renewal setup resumes its reservation after failure or reload, isolates sandbox, and cancellation preserves paid time',async()=>{
+  process.env.PAYPAL_SUBSCRIPTIONS_ENABLED='true';
+  for (const mode of ['live','sandbox'] as const) {
+    process.env.PAYPAL_MODE=mode;
+    const id=await merchant('starter'),subId='I-SETUP-'+mode;
+    await pool.query("UPDATE merchants SET current_period_end='2030-01-31 05:00:00',payment_provider='qris' WHERE id=$1",[id]);
+    let failProduct=true,created=0,cancelled=0,remoteStatus='APPROVAL_PENDING';
+    const subscriptionKeys=new Set<string>();let setupBody:any;
+    const approveUrl=`https://www.${mode==='sandbox'?'sandbox.':''}paypal.com/webapps/billing/subscriptions?ba_token=TEST`;
+    globalThis.fetch=async(input,init)=>{
+      const url=String(input);
+      assert.ok(url.startsWith(mode==='sandbox'?'https://api-m.sandbox.paypal.com/':'https://api-m.paypal.com/'));
+      if(url.endsWith('/token'))return json({access_token:'token'});
+      if(url.endsWith('/v1/catalogs/products')) {if(failProduct){failProduct=false;return json({error:'Temporary provider failure'},503);}return json({id:'PROD-SETUP'});}
+      if(url.endsWith('/v1/billing/plans')) {const plan=JSON.parse(String(init?.body));assert.equal(plan.billing_cycles[0].frequency.interval_unit,'MONTH');assert.equal(plan.billing_cycles[0].pricing_scheme.fixed_price.currency_code,'USD');return json({id:'P-SETUP'});}
+      if(url.endsWith('/v1/billing/subscriptions')) {created++;setupBody=JSON.parse(String(init?.body));subscriptionKeys.add(new Headers(init?.headers).get('PayPal-Request-Id')!);return json({id:subId});}
+      if(url.endsWith('/cancel')) {cancelled++;remoteStatus='CANCELLED';return new Response(null,{status:204});}
+      assert.ok(url.endsWith('/'+subId));return json({id:subId,plan_id:'P-SETUP',status:remoteStatus,links:[{rel:'approve',href:approveUrl}]});
+    };
+    const setup=(key:string)=>request(app).post('/api/paypal/subscription').set('x-test-merchant',id).set('origin','https://chatvice.test').set('Idempotency-Key',key).send({});
+    const failure=await setup('setup-failed-'+mode);assert.equal(failure.status,502);
+    const resumed=await setup('setup-reloaded-'+mode);assert.equal(resumed.status,200,JSON.stringify(resumed.body));assert.equal(resumed.body.subscriptionId,subId);assert.equal(resumed.body.approveUrl,approveUrl);
+    const repeated=await setup('setup-another-tab-'+mode);assert.equal(repeated.status,200);assert.equal(created,1);assert.equal(subscriptionKeys.size,1);
+    assert.equal(setupBody.start_time,'2030-01-31T05:00:00.000Z');assert.equal(setupBody.plan_id,'P-SETUP');
+    const reservation=(await pool.query('SELECT intent_id FROM payment_subscription_reservations_v2 WHERE merchant_id=$1 AND mode=$2',[id,mode])).rows[0];assert.equal(setupBody.custom_id,reservation.intent_id);
+    const pending=await request(app).get('/api/paypal/subscription/status').set('x-test-merchant',id);assert.equal(pending.body.status,'APPROVAL_PENDING');assert.equal(pending.body.approveUrl,approveUrl);
+    assert.equal((await storage.getMerchant(id))!.paypalSubscriptionId,null,'Creating a setup must not mark renewal active');
+    remoteStatus='ACTIVE';const active=await request(app).get('/api/paypal/subscription/status').set('x-test-merchant',id);assert.equal(active.body.status,'ACTIVE');assert.equal(active.body.approveUrl,null);
+    const cancel=await request(app).post('/api/paypal/subscription/cancel').set('x-test-merchant',id).set('origin','https://chatvice.test').send({});assert.equal(cancel.status,200,JSON.stringify(cancel.body));assert.equal(cancelled,1);
+    assert.equal(await count('payment_subscription_reservations_v2','merchant_id=$1 AND mode=$2',[id,mode]),0);
+    assert.equal((await storage.getMerchant(id))!.currentPeriodEnd!.toISOString(),'2030-01-31T05:00:00.000Z');assert.equal(await count('payment_transactions','merchant_id=$1',[id]),0);
+    globalThis.fetch=forbidFetch;
+  }
+  process.env.PAYPAL_MODE='live';delete process.env.PAYPAL_SUBSCRIPTIONS_ENABLED;
+});
+
 test('E2Pay callback authenticates every payment identity and concurrent retries fulfil exactly once',async()=>{
   e2Config();const id=await merchant(),intent=await intentFor(id,snapshot(),'live','e2pay');
   const fields:Record<string,string>={tranID:'E2TRAN_'+sequence,orderid:intent.id,status:'00',domain:'merchant1',amount:String(intent.amount_minor),currency:'IDR',appcode:'AP1',paydate:'2026-12-01 14:00:00',nbcb:'1'};
@@ -438,7 +474,7 @@ test('E2Pay callback authenticates every payment identity and concurrent retries
 test('verified recurring sale IDs independently extend calendar periods; activation and invalid signatures grant nothing',async()=>{
   const id=await merchant('starter');await pool.query("UPDATE merchants SET current_period_end='2030-01-31 05:00:00' WHERE id=$1",[id]);
   await pool.query("INSERT INTO payment_subscriptions_v2(provider,mode,provider_subscription_id,merchant_id,provider_plan_id,currency,amount_minor,snapshot,status) VALUES('paypal','live','I-TEST',$1,'P-TEST','USD',1900,$2,'pending')",[id,JSON.stringify({...snapshot('subscription'),credentialVersion:'v1',billingAnchorDay:31})]);
-  let signatureValid=true,saleCurrency='USD';globalThis.fetch=async(input)=>{const url=String(input);if(url.endsWith('/token'))return json({access_token:'token'});if(url.endsWith('/verify-webhook-signature'))return json({verification_status:signatureValid?'SUCCESS':'FAILURE'});if(url.includes('/v1/payments/sale/'))return json({id:url.split('/').at(-1),state:'completed',billing_agreement_id:'I-TEST',amount:{currency:saleCurrency,total:'19.00'},create_time:'2030-01-31T05:00:00Z'});return json({id:'I-TEST',plan_id:'P-TEST',status:'ACTIVE'});};
+  let signatureValid=true,saleCurrency='USD',remoteStatus='ACTIVE';globalThis.fetch=async(input)=>{const url=String(input);if(url.endsWith('/token'))return json({access_token:'token'});if(url.endsWith('/verify-webhook-signature'))return json({verification_status:signatureValid?'SUCCESS':'FAILURE'});if(url.includes('/v1/payments/sale/'))return json({id:url.split('/').at(-1),state:'completed',billing_agreement_id:'I-TEST',amount:{currency:saleCurrency,total:'19.00'},create_time:'2030-01-31T05:00:00Z'});return json({id:'I-TEST',plan_id:'P-TEST',status:remoteStatus});};
   const event=(saleId:string)=>({id:'EVENT_'+saleId,event_type:'PAYMENT.SALE.COMPLETED',resource:{id:saleId,billing_agreement_id:'I-TEST',amount:{currency:saleCurrency,total:'19.00'}}});
   assert.equal((await request(app).post('/api/paypal/webhook').send(event('SALE1'))).status,401);
   signatureValid=false;assert.equal((await request(app).post('/api/paypal/webhook').set(webhookHeaders).send(event('SALE1'))).status,401);signatureValid=true;
@@ -446,7 +482,16 @@ test('verified recurring sale IDs independently extend calendar periods; activat
   const results=await Promise.all(Array.from({length:12},()=>request(app).post('/api/paypal/webhook').set(webhookHeaders).send(event('SALE1'))));for(const result of results)assert.equal(result.status,200,JSON.stringify(result.body));
   assert.equal((await request(app).post('/api/paypal/webhook').set(webhookHeaders).send(event('SALE2'))).status,200);
   assert.equal(await count('payment_transactions','merchant_id=$1',[id]),2);assert.equal((await pool.query("SELECT current_period_end AT TIME ZONE 'UTC' AS period FROM merchants WHERE id=$1",[id])).rows[0].period.toISOString(),'2030-03-31T05:00:00.000Z');
-  saleCurrency='IDR';assert.equal((await request(app).post('/api/paypal/webhook').set(webhookHeaders).send(event('SALE3'))).status,409);assert.equal(await count('payment_transactions','merchant_id=$1',[id]),2);globalThis.fetch=forbidFetch;
+  saleCurrency='IDR';assert.equal((await request(app).post('/api/paypal/webhook').set(webhookHeaders).send(event('SALE3'))).status,409);assert.equal(await count('payment_transactions','merchant_id=$1',[id]),2);
+  for (const status of ['SUSPENDED','CANCELLED']) {
+    remoteStatus=status;
+    // A delayed activation event must use the current provider state, not reactivate an ended renewal.
+    assert.equal((await request(app).post('/api/paypal/webhook').set(webhookHeaders).send({id:'LIFECYCLE_'+status,event_type:'BILLING.SUBSCRIPTION.ACTIVATED',resource:{id:'I-TEST'}})).status,200);
+    assert.equal((await pool.query("SELECT status FROM payment_subscriptions_v2 WHERE provider_subscription_id='I-TEST'")).rows[0].status,status.toLowerCase());
+    assert.equal((await storage.getMerchant(id))!.currentPeriodEnd!.toISOString(),'2030-03-31T05:00:00.000Z');
+    assert.equal(await count('payment_transactions','merchant_id=$1',[id]),2);
+  }
+  assert.equal((await storage.getMerchant(id))!.paypalSubscriptionId,null);globalThis.fetch=forbidFetch;
 });
 test('release migration rejects untracked tables, checksum changes and unique-constraint drift',async()=>{
   await pool.query('ALTER TABLE payment_engine_migrations RENAME TO payment_engine_migrations_saved');

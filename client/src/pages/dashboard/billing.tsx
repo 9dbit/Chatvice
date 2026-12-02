@@ -291,16 +291,30 @@ export default function BillingPage() {
     lastPaymentAmount: string | null;
     lastPaymentStatus: 'succeeded' | 'failed' | 'pending';
     subscriptionId: string;
+    approveUrl: string | null;
   }
-  const hasPaypalSub = !!billingStatus?.paypalSubscriptionId;
   const { data: paymentProviders } = useQuery<any>({ queryKey: ['/api/payments/readiness'] });
   const recurringRequestKey = useRef(crypto.randomUUID());
-  const { data: paypalSubStatus, isLoading: isLoadingPaypalStatus } = useQuery<PaypalSubscriptionStatus>({
+  const { data: paypalSubStatus, isLoading: isLoadingPaypalStatus, isError: paypalStatusUnavailable } = useQuery<PaypalSubscriptionStatus|null>({
     queryKey: ["/api/paypal/subscription/status"],
-    enabled: hasPaypalSub,
-    staleTime: 5 * 60 * 1000,
+    queryFn: async () => {
+      const res = await fetch('/api/paypal/subscription/status', { credentials: 'include' });
+      if (res.status === 404) return null;
+      if (!res.ok) throw new Error('Unable to confirm PayPal renewal status');
+      return res.json();
+    },
+    enabled: !!billingStatus?.paypalSubscriptionId || !!(paymentProviders?.subscriptionsEnabled && billingStatus?.hasActiveSubscription && billingStatus.planId !== 'free'),
+    staleTime: 30 * 1000,
+    refetchOnWindowFocus: true,
+    refetchInterval: query => ['APPROVAL_PENDING', 'APPROVED'].includes(query.state.data?.status || '') ? 15000 : false,
     retry: false,
   });
+  const renewalStatus = paypalStatusUnavailable ? 'UNAVAILABLE' : paypalSubStatus?.status;
+  const hasPaypalSub = !!billingStatus?.paypalSubscriptionId || !!(paypalSubStatus?.subscriptionId && !['CANCELLED','EXPIRED'].includes(renewalStatus || ''));
+  const renewalActive = renewalStatus === 'ACTIVE';
+  const renewalPending = ['APPROVAL_PENDING','APPROVED'].includes(renewalStatus || '');
+  const renewalLabel = renewalActive ? 'Active' : renewalStatus === 'SUSPENDED' ? 'Suspended' : renewalStatus === 'CANCELLED' ? 'Cancelled' : renewalStatus === 'EXPIRED' ? 'Expired' : renewalPending ? 'Pending Approval' : isLoadingPaypalStatus ? 'Checking status' : 'Status unavailable';
+  const renewalDescription = renewalActive ? 'Your subscription renews automatically every month via PayPal.' : renewalStatus === 'SUSPENDED' ? 'PayPal has suspended automatic renewal. Check your PayPal payment method; your paid period remains available.' : ['CANCELLED','EXPIRED'].includes(renewalStatus || '') ? 'Automatic renewal has ended. Your paid period remains available.' : renewalPending ? 'Complete approval in PayPal. Automatic renewal starts only after PayPal confirms activation.' : 'We could not confirm the renewal status. Refresh before making another payment.';
 
   // Fetch addon configs and merchant addons for the Additional Services section
   const { data: addonConfigs = [] } = useQuery<any[]>({
@@ -2717,38 +2731,33 @@ export default function BillingPage() {
       )}
 
       {/* PayPal Auto-Renewal Card */}
-      {billingStatus && (hasPaypalSub || (billingStatus.hasActiveSubscription && billingStatus.billingInterval !== 'annual')) && (
+      {billingStatus && (hasPaypalSub || (billingStatus.hasActiveSubscription && billingStatus.planId !== 'free' && billingStatus.billingInterval !== 'annual')) && (
         <Card data-testid="card-paypal-auto-renewal">
           <CardHeader className="pb-3">
             <div className="flex items-center gap-2">
               <RefreshCw className="w-4 h-4 text-primary" />
               <CardTitle className="text-base font-semibold">PayPal Auto-Renewal</CardTitle>
-              {billingStatus.paypalSubscriptionId && billingStatus.paymentProvider === 'paypal' && (
-                <Badge className="bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400 border-0">Active</Badge>
-              )}
-              {billingStatus.paypalSubscriptionId && billingStatus.paymentProvider !== 'paypal' && (
-                <Badge className="bg-yellow-100 text-yellow-700 dark:bg-yellow-900/30 dark:text-yellow-400 border-0">Pending Activation</Badge>
+              {hasPaypalSub && (
+                <Badge data-testid="paypal-renewal-state" className={renewalActive ? 'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400 border-0' : 'bg-yellow-100 text-yellow-700 dark:bg-yellow-900/30 dark:text-yellow-400 border-0'}>{renewalLabel}</Badge>
               )}
             </div>
             <CardDescription>
-              {billingStatus.paypalSubscriptionId && billingStatus.paymentProvider === 'paypal'
-                ? 'Your subscription renews automatically every month via PayPal. No manual action needed.'
-                : billingStatus.paypalSubscriptionId
-                ? 'Your PayPal setup is pending approval confirmation. This may take a few minutes.'
+              {hasPaypalSub
+                ? renewalDescription
                 : 'Enable automatic monthly billing via PayPal so your chatbot never goes offline.'}
             </CardDescription>
           </CardHeader>
           <CardContent>
-            {billingStatus.paypalSubscriptionId ? (
+            {hasPaypalSub ? (
               <div className="space-y-4">
                 <div className="flex items-center gap-2 text-sm text-muted-foreground">
-                  {billingStatus.paymentProvider === 'paypal'
+                  {renewalActive
                     ? <CheckCircle className="w-4 h-4 text-green-500" />
-                    : <Loader2 className="w-4 h-4 animate-spin text-yellow-500" />}
-                  <span>{billingStatus.paymentProvider === 'paypal' ? 'Auto-renewing monthly via PayPal' : 'Awaiting PayPal activation confirmation...'}</span>
+                    : <AlertTriangle className="w-4 h-4 text-yellow-500" />}
+                  <span>{renewalActive ? 'Auto-renewing monthly via PayPal' : renewalLabel}</span>
                 </div>
 
-                {billingStatus.paymentProvider === 'paypal' && (
+                {paypalSubStatus && !paypalStatusUnavailable && (
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-3" data-testid="paypal-subscription-status-panel">
                     <div className="rounded-md bg-muted/50 px-3 py-2.5">
                       <p className="text-xs text-muted-foreground mb-0.5">Next billing date</p>
@@ -2798,7 +2807,12 @@ export default function BillingPage() {
                   </div>
                 )}
 
-                <div className="flex justify-end">
+                <div className="flex justify-end gap-2 flex-wrap">
+                {renewalPending && paypalSubStatus?.approveUrl && (
+                  <Button size="sm" asChild data-testid="button-resume-paypal-renewal">
+                    <a href={paypalSubStatus.approveUrl}>Continue PayPal Approval</a>
+                  </Button>
+                )}
                 <Button
                   variant="outline"
                   size="sm"
@@ -2813,8 +2827,10 @@ export default function BillingPage() {
                         headers: { 'Content-Type': 'application/json' },
                       });
                       if (!res.ok) throw new Error('Failed to cancel');
+                      recurringRequestKey.current = crypto.randomUUID();
                       toast({ title: 'Auto-renewal cancelled', description: 'Your subscription will no longer auto-renew.' });
                       queryClient.invalidateQueries({ queryKey: ['/api/billing/status'] });
+                      queryClient.invalidateQueries({ queryKey: ['/api/paypal/subscription/status'] });
                     } catch {
                       toast({ title: 'Error', description: 'Failed to cancel auto-renewal. Please try again.', variant: 'destructive' });
                     } finally {
@@ -2822,7 +2838,7 @@ export default function BillingPage() {
                     }
                   }}
                 >
-                  {paypalAutoRenewalLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : 'Cancel Auto-Renewal'}
+                  {paypalAutoRenewalLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : ['CANCELLED','EXPIRED'].includes(renewalStatus || '') ? 'Confirm Renewal Ended' : 'Cancel Auto-Renewal'}
                 </Button>
                 </div>
               </div>
