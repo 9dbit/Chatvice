@@ -1,0 +1,10 @@
+import {z} from 'zod';
+import {SEO_SCOPES} from './seo-content';
+export const draftSchema=z.object({title:z.string().trim().min(10).max(90),excerpt:z.string().trim().min(30).max(240),metaDescription:z.string().trim().min(50).max(170),content:z.string().min(100).max(40000),tags:z.array(z.string().max(60)).max(8)}).strict();
+export const sourceSchema=z.object({id:z.string().min(1).max(80),url:z.string().url().max(500).refine(v=>v.startsWith('https://')),text:z.string().min(10).max(6000),verifiedAt:z.string().max(50)}).strict();
+export const sourcesSchema=z.array(sourceSchema).min(1).max(8);
+export const settingsSchema=z.object({autoDraft:z.boolean(),autoPublish:z.boolean(),draftsPerDay:z.number().int().min(1).max(5),publishPerDay:z.number().int().min(1).max(10),dailyTokenLimit:z.number().int().min(20000).max(500000),draftHourJakarta:z.number().int().min(0).max(23),modelId:z.string().min(1).max(80)}).strict();
+export const defaultSettings={autoDraft:true,autoPublish:true,draftsPerDay:1,publishPerDay:2,dailyTokenLimit:40000,draftHourJakarta:8,modelId:'active'};
+export const opportunitySchema=z.object({keyword:z.string().trim().min(8).max(200),scope:z.enum(SEO_SCOPES),format:z.enum(['guide','tutorial','template','comparison','case-study']).default('guide'),locale:z.enum(['id','en']).default('id'),action:z.enum(['create','refresh']).default('create'),targetPostId:z.string().max(40).optional()}).strict().refine(v=>v.action!=='refresh'||!!v.targetPostId);
+export type SeoDraft=z.infer<typeof draftSchema>;export type SeoSource=z.infer<typeof sourceSchema>;export type SeoSettings=z.infer<typeof settingsSchema>;
+export interface SeoItem {id:string;keyword:string;scope:string;format:string;locale:string;action:string;targetPostId?:string;status:string;revision:number;draft:SeoDraft|null;sources:SeoSource[];checks:{code:string;severity:'error'|'warning';message:string}[];tokens:number;provider?:string;model?:string;error?:string|null;scheduled_at:string|null;published_at:string|null;slug:string|null;verification:any;updated_at:string;approval?:{revision:number;hash:string;actor:string;at:string}|null;}

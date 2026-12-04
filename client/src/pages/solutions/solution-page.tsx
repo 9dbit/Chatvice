@@ -10,8 +10,8 @@ import type { SolutionPageData } from "./solutions-data";
 import { solutionsBySlug } from "./solutions-data";
 
 function buildShareUrl(slug: string): string {
-  const base = `${window.location.origin}/${slug}`;
-  const merchantId = localStorage.getItem("merchantId");
+  const base = `https://chatvice.app/${slug}`;
+  const merchantId = typeof window === "undefined" ? null : localStorage.getItem("merchantId");
   const params = new URLSearchParams({
     utm_source: "chatvice",
     utm_medium: "merchant-share",

@@ -3147,6 +3147,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
   // Middleware to inject page-specific OG tags into HTML responses
   // Intercepts HTML being sent and replaces default OG tags with page-specific ones
   app.use(async (req: Request, res: Response, next: NextFunction) => {
+    if (process.env.NODE_ENV === "production") return next();
     if (req.path.startsWith("/api/") || 
         req.path.startsWith("/uploads/") || 
         req.path.startsWith("/db-files/") ||

@@ -1,3 +1,4 @@
+import {registerSeoRoutes} from "./seo-routes";
 import { mediaDirectory } from "./mediaPaths";
 import { backgroundJobsEnabled } from "./backgroundJobs";
 import express, { type Request, Response, NextFunction } from "express";
@@ -251,6 +252,7 @@ app.use((req, res, next) => {
 
   await ensureWelcomeBubblePromoColumns(pool);
   await registerRoutes(httpServer, app);
+  registerSeoRoutes(app,(req,res,next)=>{if(!req.session?.userId||req.session.userType!=="admin"||!req.session.isAdmin){res.status(401).json({error:"Admin authentication required"});return;}next();});
 
   // Customer media guards registered with the routes must run before static delivery.
   app.use("/uploads", express.static(uploadsPath));

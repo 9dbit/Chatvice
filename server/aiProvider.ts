@@ -329,3 +329,12 @@ export async function embeddingClient() {
   const stored = await readStored();
   return clientFor({ ...stored, config: { ...stored.config, provider: 'openai' } });
 }
+
+// SEO requests select an existing model profile without changing the active merchant model.
+export async function completeSeoContent(modelId:string,params:any){
+ let stored=await readStored();
+ if(modelId!=='active'){const model=profiles(stored).find(m=>m.id===modelId);if(!model)throw Error('Configured SEO model is unavailable');stored=modelConfig(stored,model);}
+ const routed=routeCompletion(stored.config,params);
+ try {const response=await clientFor(stored).chat.completions.create(routed);return {response,provider:stored.config.provider,model:routed.model};}
+ catch {throw Error('SEO provider request failed; inspect configuration');}
+}

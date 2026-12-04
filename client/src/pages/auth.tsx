@@ -1,3 +1,4 @@
+import {trackSeo} from "@/lib/seo-events";
 import { registerMerchantSchema } from "@shared/schema";
 import { useMerchantUI } from "@/hooks/use-merchant-ui";
 import { useState, useEffect } from "react";
@@ -458,6 +459,7 @@ export function RegisterPage() {
       return responseData;
     },
     onSuccess: (data: { success: boolean; merchantId: string; requiresVerification?: boolean }) => {
+      if(data.success) trackSeo("signup_complete");
       if (data.requiresVerification) {
         setRegistrationSuccess(true);
         setRegisteredEmail(form.getValues("email"));

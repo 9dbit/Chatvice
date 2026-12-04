@@ -1,0 +1,7 @@
+import assert from 'node:assert/strict';import {pathToFileURL} from 'node:url';import {resolve} from 'node:path';import {STATIC_PAGES} from '../server/sitemap';
+const renderer=await import(pathToFileURL(resolve('dist/public-ssr/render.mjs')).href);let passed=0;const skipped:string[]=[];
+for(const p of STATIC_PAGES){const seo=renderer.describePage(p.url);if(!seo){skipped.push(p.url);continue;}const body=renderer.renderPublic(p.url,[{key:['/api/blog/posts'],data:[]}]);assert(body?.includes('<h1'),p.url+' lacks initial heading');assert(seo.title&&seo.description);passed++;}
+assert.equal(skipped.length,0,'Sitemap URLs lack renderer: '+skipped.join(','));
+for(const path of ['/','/chatbot-toko-online','/chatbot-ecommerce','/chatbot-company-profile','/chatbot-customer-service']){const body=renderer.renderPublic(path);assert.match(body,/<h1[^>]*>[\s\S]*?Chatvice[\s\S]*?<\/h1>/);}
+const sample={id:'fixture',slug:'fixture',title:'Chatvice test article',excerpt:'Verified test article',metaDescription:'Verified test description',content:'<h2>Known content</h2><p>Visible without JavaScript</p>',category:'Tutorial',author:'Chatvice Team',tags:[],published:true,publishedAt:'2026-12-04T00:00:00Z'};const article=renderer.renderPublic('/blog/fixture',[{key:['/api/blog/posts','fixture'],data:sample}]);assert(article.includes(sample.content));
+console.log(`PASS: ${passed} sitemap pages render headings, five brand headings and article body in initial HTML.`);

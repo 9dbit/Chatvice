@@ -1,0 +1,7 @@
+export const SEO_SCOPES=['toko-online','ecommerce','company-profile','customer-service'] as const;
+export type SeoScope=typeof SEO_SCOPES[number];
+export const scopeLabels:Record<SeoScope,string>={'toko-online':'Toko online',ecommerce:'E-commerce','company-profile':'Company profile','customer-service':'Customer service'};
+export const pilotTopics=[
+['Cara memasang widget Chatvice pada toko online','toko-online','tutorial'],['Menyiapkan FAQ pengiriman dan retur toko online','toko-online','template'],['Cara menyiapkan knowledge base Chatvice untuk ecommerce','ecommerce','tutorial'],['Checklist informasi produk untuk customer service ecommerce','ecommerce','guide'],['Cara menggunakan Chatvice pada website company profile','company-profile','tutorial'],['Template FAQ layanan dan kontak perusahaan','company-profile','template'],['Cara menyiapkan eskalasi Chatvice kepada tim customer service','customer-service','tutorial'],['Checklist review jawaban AI customer service sebelum digunakan','customer-service','guide']
+] as const;
+export const productFacts=[{id:'product',url:'https://chatvice.app/docs',text:'Chatvice menyediakan widget untuk website, knowledge base untuk informasi bisnis, dan eskalasi percakapan kepada tim. Knowledge base tidak dengan sendirinya memberikan akses langsung ke stok, status pesanan, pembayaran atau refund. Kemampuan integrasi harus diperiksa pada konfigurasi yang tersedia.',verifiedAt:'2026-12-04T00:00:00.000Z'}];

@@ -1,3 +1,4 @@
+import SeoEngine from "@/components/admin/seo-engine";
 import PaymentProviderSettings from "@/components/payments/PaymentProviderSettings";
 import { AdminAIProvider } from "@/components/admin-ai-provider";
 import { useState, useEffect, useRef, useCallback, useMemo } from "react";
@@ -432,6 +433,7 @@ export default function AdminDashboard() {
     { id: "withdrawals", label: "Withdrawals", icon: Wallet },
     { id: "knowledge-templates", label: "Knowledge Templates", icon: BookOpen },
     { id: "additional-services", label: "Additional Services", icon: Sparkles },
+    { id: "seo-engine", label: "SEO Content Engine", icon: FileText },
     { id: "blog-management", label: "Blog Management", icon: FileText },
     { id: "activity-logs", label: "Activity Logs", icon: Activity },
     { id: "user-data", label: "Customer Data", icon: Users },
@@ -634,6 +636,7 @@ export default function AdminDashboard() {
             
             {activeTab === "additional-services" && <AdditionalServicesTabWrapper toast={toast} />}
             
+            {activeTab === "seo-engine" && <SeoEngine />}
             {activeTab === "blog-management" && <BlogManagementTab toast={toast} />}
             
             {activeTab === "activity-logs" && <ActivityLogsTab toast={toast} />}
@@ -13918,7 +13921,7 @@ function BlogManagementTab({ toast }: { toast: any }) {
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h2 className="text-xl font-bold">Blog Management</h2>
-          <p className="text-sm text-muted-foreground">Manage AI-generated blog articles. New posts are auto-generated daily at 01:00 UTC.</p>
+          <p className="text-sm text-muted-foreground">Gunakan SEO Content Engine untuk draft, review, dan publikasi terjadwal.</p>
         </div>
         <Button
           onClick={handleGenerate}

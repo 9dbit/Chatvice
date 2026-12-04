@@ -1,0 +1,38 @@
+name: Chatvice SEO rebuild acceptance
+on:
+  push:
+    branches: [feat/chatvice-seo-rebuild-20261204]
+  pull_request:
+    paths: ['server/seo-*.ts', 'shared/seo-*.ts', 'shared/public-seo.ts', 'client/**', 'script/*seo*', 'package*.json', '.github/workflows/seo-rebuild.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: seo_test
+          POSTGRES_PASSWORD: synthetic_ci_only
+          POSTGRES_DB: chatvice_seo_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U seo_test -d chatvice_seo_test"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      SEO_TEST_DATABASE_URL: postgresql://seo_test:synthetic_ci_only@localhost:5432/chatvice_seo_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: node --import tsx --test server/__tests__/seo-rebuild.node.test.ts server/__tests__/seo-postgres.node.test.ts
+      - run: node --test server/__tests__/legacy-payment-routes.node.test.mjs
+      - run: npm run build
+      - run: node --import tsx script/verify-public-seo.ts
+      - run: npx playwright install --with-deps chromium
+      - run: node --import tsx script/verify-seo-browser.ts

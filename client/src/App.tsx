@@ -1,3 +1,4 @@
+import {SeoTracker} from "@/components/seo-tracker";
 import { Switch, Route, useLocation } from "wouter";
 import { useEffect } from "react";
 import { queryClient } from "./lib/queryClient";
@@ -356,6 +357,7 @@ function MainRouter() {
       <Route path="/chatbot-pendidikan">
         {() => <SolutionPage solution={solutionsBySlug["chatbot-pendidikan"]} />}
       </Route>
+      <Route path="/chatbot-company-profile">{() => <SolutionPage solution={solutionsBySlug["chatbot-company-profile"]} />}</Route>
       <Route path="/chatbot-ecommerce">
         {() => <SolutionPage solution={solutionsBySlug["chatbot-ecommerce"]} />}
       </Route>
@@ -429,7 +431,7 @@ function App() {
       <QueryClientProvider client={queryClient}>
         <LanguageProvider>
           <TooltipProvider>
-            <DynamicHead />
+            <DynamicHead /><SeoTracker />
             <ScrollToTop />
             <SessionExpiredListener />
             <Toaster />
