@@ -44,8 +44,12 @@ describe("merchant signup", () => {
     await user.type(screen.getByTestId("input-register-confirm-password"), account.confirmPassword);
     await user.click(screen.getByTestId("button-register-submit"));
     expect(await screen.findByRole("heading", { name: "Check Your Email" })).toBeInTheDocument();
-    expect(request).toHaveBeenCalledOnce();
-    expect(registerMerchantSchema.safeParse(JSON.parse(request.mock.calls[0][1].body)).success).toBe(true);
+    const registrations = request.mock.calls.filter(([url]) => url === "/api/auth/register");
+    expect(registrations).toHaveLength(1);
+    expect(registerMerchantSchema.safeParse(JSON.parse(registrations[0][1].body)).success).toBe(true);
+    const events = request.mock.calls.filter(([url]) => url === "/api/seo/events");
+    expect(events).toHaveLength(1);
+    expect(JSON.parse(events[0][1].body).event).toBe("signup_complete");
   });
   it("shows field errors instead of leaving the empty submit button disabled", async () => {
     setup(<RegisterPage />);
