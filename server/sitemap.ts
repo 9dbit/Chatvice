@@ -47,6 +47,7 @@ const STATIC_PAGES: StaticPage[] = [
   { url: "/chatbot-makassar", priority: "0.9", changefreq: "weekly" },
   { url: "/chatbot-bali", priority: "0.9", changefreq: "weekly" },
   { url: "/chatbot-yogyakarta", priority: "0.9", changefreq: "weekly" },
+  { url: "/chatbot-company-profile", priority: "0.9", changefreq: "weekly" },
   // Industry-targeted solution pages
   { url: "/chatbot-restoran", priority: "0.9", changefreq: "weekly" },
   { url: "/chatbot-klinik", priority: "0.9", changefreq: "weekly" },
@@ -59,7 +60,6 @@ const STATIC_PAGES: StaticPage[] = [
   { url: "/compare", priority: "0.90", changefreq: "weekly" },
   { url: "/vs/livechat", priority: "0.85", changefreq: "weekly" },
   { url: "/vs/tawkto", priority: "0.85", changefreq: "weekly" },
-  { url: "/vs/chatport", priority: "0.85", changefreq: "weekly" },
   { url: "/vs/freshdesk", priority: "0.85", changefreq: "weekly" },
   { url: "/vs/zendesk", priority: "0.85", changefreq: "weekly" },
   { url: "/vs/intercom", priority: "0.85", changefreq: "weekly" },
@@ -94,7 +94,7 @@ export function generateStaticSitemap(baseUrl: string): string {
   for (const page of STATIC_PAGES) {
     xml += `  <url>\n`;
     xml += `    <loc>${escapeXml(cleanBaseUrl + page.url)}</loc>\n`;
-    xml += `    <lastmod>${today}</lastmod>\n`;
+
     xml += `    <changefreq>${page.changefreq}</changefreq>\n`;
     xml += `    <priority>${page.priority}</priority>\n`;
     xml += `  </url>\n`;
@@ -111,12 +111,12 @@ export function generateBlogSitemap(baseUrl: string, blogPosts: BlogPost[]): str
   let xml = `<?xml version="1.0" encoding="UTF-8"?>\n`;
   xml += `<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n`;
 
-  for (const post of blogPosts) {
-    const lastmod = post.publishedAt
+  for (const post of blogPosts.filter(p=>p.published)) {
+    const lastmod = (post as any).updatedAt ? new Date((post as any).updatedAt).toISOString() : post.publishedAt
       ? new Date(post.publishedAt).toISOString().split("T")[0]
       : (post.generatedAt ? new Date(post.generatedAt).toISOString().split("T")[0] : today);
 
-    const isComparison = post.category?.toLowerCase() === "comparison";
+    const isComparison = false;
 
     if (isComparison) {
       xml += `  <url>\n`;
@@ -142,17 +142,17 @@ export function generateBlogSitemap(baseUrl: string, blogPosts: BlogPost[]): str
 export function generateSitemapIndex(baseUrl: string, blogLastmod?: string): string {
   const cleanBaseUrl = cleanBase(baseUrl);
   const today = todayIso();
-  const blogMod = blogLastmod || today;
+  const blogMod = blogLastmod;
 
   let xml = `<?xml version="1.0" encoding="UTF-8"?>\n`;
   xml += `<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n`;
   xml += `  <sitemap>\n`;
   xml += `    <loc>${escapeXml(cleanBaseUrl + "/sitemap-static.xml")}</loc>\n`;
-  xml += `    <lastmod>${today}</lastmod>\n`;
+
   xml += `  </sitemap>\n`;
   xml += `  <sitemap>\n`;
   xml += `    <loc>${escapeXml(cleanBaseUrl + "/sitemap-blog.xml")}</loc>\n`;
-  xml += `    <lastmod>${blogMod}</lastmod>\n`;
+  if(blogMod) xml += `    <lastmod>${blogMod}</lastmod>\n`;
   xml += `  </sitemap>\n`;
   xml += `</sitemapindex>`;
   return xml;
@@ -172,18 +172,18 @@ export function generateSitemap(baseUrl: string, blogPosts: BlogPost[]): string 
   for (const page of STATIC_PAGES) {
     xml += `  <url>\n`;
     xml += `    <loc>${escapeXml(cleanBaseUrl + page.url)}</loc>\n`;
-    xml += `    <lastmod>${today}</lastmod>\n`;
+
     xml += `    <changefreq>${page.changefreq}</changefreq>\n`;
     xml += `    <priority>${page.priority}</priority>\n`;
     xml += `  </url>\n`;
   }
 
-  for (const post of blogPosts) {
-    const lastmod = post.publishedAt
+  for (const post of blogPosts.filter(p=>p.published)) {
+    const lastmod = (post as any).updatedAt ? new Date((post as any).updatedAt).toISOString() : post.publishedAt
       ? new Date(post.publishedAt).toISOString().split("T")[0]
       : (post.generatedAt ? new Date(post.generatedAt).toISOString().split("T")[0] : today);
 
-    const isComparison = post.category?.toLowerCase() === "comparison";
+    const isComparison = false;
 
     if (isComparison) {
       xml += `  <url>\n`;

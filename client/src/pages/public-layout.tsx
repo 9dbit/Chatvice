@@ -1,3 +1,4 @@
+import {publicSeo} from "@shared/public-seo";
 import { Link, useLocation } from "wouter";
 import { Button } from "@/components/ui/button";
 import { ThemeToggle } from "@/components/theme-toggle";
@@ -417,6 +418,7 @@ interface PublicPageLayoutProps {
 
 export default function PublicPageLayout({ children, title, description }: PublicPageLayoutProps) {
   useEffect(() => {
+    const registered=publicSeo(window.location.pathname);title=registered?.title||title;description=registered?.description||description;
     const defaultTitle = "Chatvice - AI Customer Service Platform";
     const defaultDescription = "AI-powered customer service chatbot platform. Automate support, reduce costs, and delight customers with intelligent AI agents.";
     

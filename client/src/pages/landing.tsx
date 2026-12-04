@@ -74,16 +74,10 @@ const landingSoftwareAppSchema = {
   "@context": "https://schema.org",
   "@type": "SoftwareApplication",
   "name": "Chatvice",
-  "description": "AI-powered customer service chatbot platform for businesses. Automate support, reduce costs, and delight customers with intelligent AI agents powered by LEXA1.",
   "applicationCategory": "BusinessApplication",
   "operatingSystem": "Web",
   "url": "https://chatvice.app",
-  "offers": [
-    { "@type": "Offer", "name": "Free", "price": "0", "priceCurrency": "USD", "description": "Free plan with basic features" },
-    { "@type": "Offer", "name": "Starter", "price": "29", "priceCurrency": "USD", "description": "1 agent, 1,000 messages/month, basic features" },
-    { "@type": "Offer", "name": "Pro", "price": "99", "priceCurrency": "USD", "description": "5 agents, 10,000 messages/month, human escalation, analytics" },
-    { "@type": "Offer", "name": "Enterprise", "description": "Unlimited agents and messages, SLA, dedicated support" }
-  ]
+  "description": "AI customer service untuk toko online, ecommerce dan website perusahaan."
 };
 
 interface LandingPageSettings {
@@ -844,13 +838,12 @@ function HeroSection() {
           <div className="w-full max-w-[1400px] mx-auto px-6 sm:px-8 lg:px-12">
             <div className="max-w-xl md:max-w-3xl text-left">
               <p className="text-white/80 text-sm md:text-xl font-medium mb-1 md:mb-2 tracking-wide" style={{ fontFamily: "'D-DIN', sans-serif" }}>
-                09 December 2025
+                AI untuk website bisnis Anda
               </p>
               <h1 className="text-5xl md:text-7xl lg:text-9xl font-black tracking-tight leading-[0.8] text-white mb-1 md:mb-2" style={{ fontFamily: "'D-DIN', sans-serif" }}>
-                Meet<br />
-                <span className="text-[#7c3aed]">LEXA1</span>
+                <span className="text-[#7c3aed]">Chatvice</span>
               </h1>
-              <FlippingHeroText />
+              <p className="text-xl md:text-2xl text-white mt-5 mb-6">AI Customer Service &amp; Sales Assistant untuk Website Bisnis</p>
               <div className="flex flex-col sm:flex-row gap-2">
                 <Link href="/register" className="w-full sm:w-auto">
                   <Button size="lg" className="w-full sm:w-auto min-w-[180px] bg-[#7c3aed] hover:bg-[#6d28d9] text-white px-6 md:px-8 font-semibold text-sm md:text-base" data-testid="button-hero-start">

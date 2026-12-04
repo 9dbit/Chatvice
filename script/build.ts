@@ -37,6 +37,7 @@ async function buildAll() {
   console.log("building client...");
   await viteBuild();
 
+  await viteBuild({build:{ssr:"src/entry-public.tsx",outDir:"../dist/public-ssr",emptyOutDir:true,rollupOptions:{output:{entryFileNames:"render.mjs"}}}});
   console.log("building server...");
   const pkg = JSON.parse(await readFile("package.json", "utf-8"));
   const allDeps = [
@@ -45,6 +46,8 @@ async function buildAll() {
   ];
   const externals = allDeps.filter((dep) => !allowlist.includes(dep));
 
+  await esbuild({entryPoints:["server/seo-migrate.ts"],platform:"node",bundle:true,format:"cjs",outfile:"dist/seo-migrate.cjs",external:externals});
+  await esbuild({entryPoints:["server/seo-worker-main.ts"],platform:"node",bundle:true,format:"cjs",outfile:"dist/seo-worker.cjs",external:externals});
   await esbuild({
     entryPoints: ["server/index.ts"],
     platform: "node",

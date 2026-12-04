@@ -2505,6 +2505,7 @@ export const blogPosts = pgTable("blog_posts", {
   featured: boolean("featured").notNull().default(false),
   published: boolean("published").notNull().default(true),
   heroImageKey: text("hero_image_key"),
+  updatedAt: timestamp("updated_at"),
   generatedAt: timestamp("generated_at").defaultNow(),
   publishedAt: timestamp("published_at"),
 }, (table) => ({
