@@ -27,16 +27,9 @@ function addressArray(value: string[] | undefined): string[] {
  * gets two tenant-scoped copies; duplicates are suppressed per mailbox.
  */
 export type IngestedMessageRef = {id:string;tenantId:string;mailboxId:string};
-export async function ingestIncomingMail(data: IncomingMail): Promise<{
-  saved:number;duplicate:number;unmatched:boolean;messages:IngestedMessageRef[]
-}> {
-  const from=normalizeEmail(data.from);
-  const to=addressArray(data.to), cc=addressArray(data.cc), bcc=addressArray(data.bcc);
-  const recipients=Array.from(new Set(data.envelopeRecipients===undefined?[...to,...cc,...bcc]:addressArray(data.envelopeRecipients)));
-  if (!from || !recipients.length || data.eventId.length>255 || data.eventId.length<1) {
-    throw new Error("Invalid inbound email");
-  }
-  const boxes=await pool.query<{id:string;tenant_id:string}>(`
+export type InboundMailboxRef = {id:string;tenant_id:string};
+export async function findInboundMailboxes(recipients:string[]):Promise<InboundMailboxRef[]> {
+  const boxes=await pool.query<InboundMailboxRef>(`
     SELECT DISTINCT b.id,b.tenant_id FROM mail_mailboxes b
     JOIN mail_domains d ON d.id=b.domain_id AND d.tenant_id=b.tenant_id
     WHERE b.enabled=true AND d.status='verified' AND (
@@ -48,9 +41,26 @@ export async function ingestIncomingMail(data: IncomingMail): Promise<{
           AND lower(a.local_part || '@' || ad.domain) = ANY($1::text[])
       ))
   `,[recipients]);
+  return boxes.rows;
+}
+export async function ingestIncomingMail(data: IncomingMail, expectedMailbox?:InboundMailboxRef): Promise<{
+  saved:number;duplicate:number;unmatched:boolean;messages:IngestedMessageRef[]
+}> {
+  const from=normalizeEmail(data.from);
+  const to=addressArray(data.to), cc=addressArray(data.cc), bcc=addressArray(data.bcc);
+  const recipients=Array.from(new Set(data.envelopeRecipients===undefined?[...to,...cc,...bcc]:addressArray(data.envelopeRecipients)));
+  if (!from || !recipients.length || data.eventId.length>255 || data.eventId.length<1) {
+    throw new Error("Invalid inbound email");
+  }
+  const boxes=await findInboundMailboxes(recipients);
+  // A direct SMTP delivery has exactly one authenticated envelope recipient.
+  // Recheck the resolved mailbox before any write, including tenant identity.
+  if(expectedMailbox && (recipients.length!==1 || boxes.length!==1 ||
+    boxes[0].id!==expectedMailbox.id || boxes[0].tenant_id!==expectedMailbox.tenant_id))
+    throw new Error("Inbound recipient changed or is ambiguous");
   let saved=0, duplicate=0;
   const messages:IngestedMessageRef[]=[];
-  for(const box of boxes.rows) {
+  for(const box of boxes) {
     const client=await pool.connect();
     try {
       await client.query("BEGIN");
@@ -89,6 +99,6 @@ export async function ingestIncomingMail(data: IncomingMail): Promise<{
     } catch(err) { await client.query("ROLLBACK"); throw err; }
     finally {client.release();}
   }
-  return {saved,duplicate,unmatched:boxes.rowCount===0,messages};
+  return {saved,duplicate,unmatched:boxes.length===0,messages};
 }
 

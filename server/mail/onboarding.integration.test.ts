@@ -24,6 +24,7 @@ const {pool}=await import("../db");
 const {createStandaloneMailbox,activateMailbox,acceptProvisioningProbe,runProvisioningChecks,tokenHash,registerMailActivation}=await import("./onboarding");
 const {findManagedRecipient,verifyRouteEnvelope,resolveRoutedRecipient,registerMailRouterLookup}=await import("./router");
 const {registerMailLogin}=await import("./login");
+const {registerMailRouterRaw}=await import("./router-raw");
 const {registerMailRoutes}=await import("./routes");
 const {decryptMailField}=await import("./crypto");
 const {verifyMailPassword,hashMailPassword}=await import("./password");
@@ -31,7 +32,7 @@ const {ingestIncomingMail}=await import("./ingest");
 const tenant="onboarding_ci",domain=randomUUID(),legacy=randomUUID(),password="Synthetic unique passphrase for onboarding tests 2026!";
 await pool.query("INSERT INTO mail_domains(id,tenant_id,domain,status,verification_token) VALUES($1,$2,'accounts.example.invalid','verified','fixture')",[domain,tenant]);
 await pool.query("INSERT INTO mail_mailboxes(id,tenant_id,domain_id,local_part,display_name) VALUES($1,$2,$3,'existing','Existing mailbox')",[legacy,tenant,domain]);
-const app=express();registerMailRouterLookup(app);app.use(express.json({verify:(req,_res,buf)=>{req.rawBody=Buffer.from(buf)}}));
+const app=express();registerMailRouterLookup(app);registerMailRouterRaw(app);app.use(express.json({verify:(req,_res,buf)=>{req.rawBody=Buffer.from(buf)}}));
 registerMailLogin(app,pool,process.env.CHATVICE_MAIL_APP_ORIGIN!,process.env.CHATVICE_MAIL_SESSION_SECRET!);
 registerMailActivation(app);registerMailRoutes(app);
 const server=app.listen(0,"127.0.0.1");await new Promise<void>(r=>server.once("listening",r));
@@ -131,5 +132,32 @@ test("admin invitation rotation invalidates the previous link and cannot reset a
   await pool.query("UPDATE mail_login_users SET enabled=true WHERE email=$1",[pending.address]);
   const status=await (await api("/api/mail/onboarding/status",undefined,ac)).json();assert.equal(status.mailboxes.find((x:any)=>x.mailbox_id===created.id).status,"ready");
   assert.equal(status.mailboxes.find((x:any)=>x.mailbox_id===pending.id).status,"pending");
+});
+test("direct MIME persists new and existing inboxes, handles setup probes, and never trusts header recipients",async()=>{
+  const fresh=await createStandaloneMailbox(tenant,{domainId:domain,localPart:"raw-new",displayName:"Raw New"});
+  const p=(await pool.query("SELECT * FROM mail_mailbox_provisioning WHERE mailbox_id=$1",[fresh.id])).rows[0];
+  const probe=decryptMailField(p.tenant_id,p.probe_id,"message-text",p.probe_secret);
+  const send=(address:string,body:string,mid:string)=>actualFetch(base+"/api/mail/router/raw",{
+    method:"POST",headers:{Authorization:"Bearer "+process.env.CHATVICE_MAIL_ROUTER_SECRET,
+      "Content-Type":"message/rfc822","X-Chatvice-Recipient":address},
+    body:["From: sender@example.invalid","To: existing@accounts.example.invalid","Subject: Synthetic OTP",
+      "Message-ID: "+mid,"MIME-Version: 1.0","Content-Type: text/plain; charset=utf-8","",""+body].join("\r\n")});
+  const verified=await send(fresh.address,"CHATVICE-SETUP-V1:"+p.probe_id+":"+probe,"<probe@example.invalid>");
+  assert.equal(verified.status,200);assert.equal((await verified.json()).setupVerified,true);
+  assert.equal((await pool.query("SELECT state FROM mail_mailbox_provisioning WHERE mailbox_id=$1",[fresh.id])).rows[0].state,"verified");
+  const first=await send(fresh.address,"Synthetic OTP 723681","<raw-new@example.invalid>");
+  assert.equal(first.status,200);assert.equal((await first.json()).saved,1);
+  const repeat=await send(fresh.address,"Synthetic OTP 723681","<raw-new@example.invalid>");
+  assert.equal(repeat.status,200);assert.equal((await repeat.json()).deduplicated,1);
+  assert.equal((await pool.query("SELECT count(*)::int n FROM mail_messages WHERE mailbox_id=$1",[fresh.id])).rows[0].n,1);
+  assert.equal((await pool.query("SELECT count(*)::int n FROM mail_messages WHERE mailbox_id=$1",[legacy])).rows[0].n,0);
+  const old=await send("existing@accounts.example.invalid","Synthetic OTP 864297","<raw-old@example.invalid>");
+  assert.equal(old.status,200);assert.equal((await old.json()).saved,1);
+  const alias=await send("taken-alias@accounts.example.invalid","Synthetic alias message","<raw-alias@example.invalid>");
+  assert.equal(alias.status,200);assert.equal((await alias.json()).saved,1);
+  const missing=await send("unknown@accounts.example.invalid","Synthetic OTP","<raw-missing@example.invalid>");
+  assert.equal(missing.status,404);assert.equal((await missing.json()).error,"unknown_recipient");
+  await pool.query("UPDATE mail_mailboxes SET enabled=false WHERE id=$1",[fresh.id]);
+  assert.equal((await send(fresh.address,"Synthetic OTP","<raw-disabled@example.invalid>")).status,404);
 });
 test.after(async()=>{globalThis.fetch=actualFetch;await new Promise<void>(r=>server.close(()=>r()));await pool.end();await admin.query(`DROP DATABASE "${name}"`);await admin.end();});
